@@ -11,7 +11,14 @@
 
 This fork contains an updated ApexCharts.js (the latest one) and several fixes. 
 
-As far as I remember **no loss of functionality or breaking changes** result from using this fork over RomRider's.
+**No loss of functionality or breaking changes** is expected from using this fork over RomRider's.
+
+## License warning
+
+Apexcharts is released on a [dual license](https://apexcharts.com/license/), which allows use in 
+non-commercial environments below $2 million USD in annual revenue, but some more restrictions are 
+present, therefore be sure to check their license rules if you are not using this card strictly at home.
+
 
 ![Header](https://github.com/dewi-ny-je/apexcharts-card/raw/master/docs/Header.png)
 
