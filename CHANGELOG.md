@@ -1,3 +1,9 @@
+## [2.8.0](https://github.com/dewi-ny-je/apexcharts-card/compare/v2.7.0...v2.8.0) (2026-09-22)
+
+### Features
+
+* **deps:** update ApexCharts to 7.4.0 ([4015467](https://github.com/dewi-ny-je/apexcharts-card/commit/4015467e275e75b6999ba48e14d615527d72a99c))
+
 ## [2.7.0](https://github.com/dewi-ny-je/apexcharts-card/compare/v2.6.0...v2.7.0) (2026-09-08)
 
 ### Features
