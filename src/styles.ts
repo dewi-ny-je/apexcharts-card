@@ -165,10 +165,6 @@ export const stylesApex: CSSResultGroup = css`
     --apx-tt-border: var(--divider-color);
   }
 
-  .apexcharts-canvas .apexcharts-tooltip-title {
-    background: var(--primary-background-color);
-  }
-
   .apexcharts-canvas .apexcharts-xaxistooltip,
   .apexcharts-canvas .apexcharts-yaxistooltip {
     --apx-axt-bg: var(--card-background-color);
@@ -178,11 +174,10 @@ export const stylesApex: CSSResultGroup = css`
 
   /* The toolbar is disabled by default; these only take effect if a user
      re-enables it via apex_config, preserving the card's prior HA theming.
-     ApexCharts 7.x paints the toolbar and its menu with fixed light colors
-     (no CSS variables for them yet), which made the icons unreadable on a
-     dark Home Assistant theme. */
+     ApexCharts 8 declares the toolbar and menu variables on those elements
+     themselves, so they are overridden there. */
   .apexcharts-canvas .apexcharts-toolbar {
-    background: transparent;
+    --apx-toolbar-bg: transparent;
   }
 
   .apexcharts-canvas .apexcharts-menu-icon,
@@ -214,13 +209,10 @@ export const stylesApex: CSSResultGroup = css`
   }
 
   .apexcharts-canvas .apexcharts-menu {
-    background: var(--card-background-color);
-    border-color: var(--divider-color);
-    color: var(--primary-text-color);
-  }
-
-  .apexcharts-canvas .apexcharts-menu-item:hover {
-    background: var(--secondary-background-color);
+    --apx-menu-bg: var(--card-background-color);
+    --apx-menu-fg: var(--primary-text-color);
+    --apx-menu-border: var(--divider-color);
+    --apx-menu-hover: var(--secondary-background-color);
   }
 
   /* spinner */
