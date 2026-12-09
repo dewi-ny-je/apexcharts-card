@@ -189,18 +189,28 @@ class ChartsCard extends LitElement {
       window.requestAnimationFrame(() => {
         this._updateOnInterval();
       });
-      // Valid because setConfig has been done.
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-      this._intervalTimeout = setInterval(() => this._updateOnInterval(), this._interval!);
     }
+    this._restartInterval();
   }
 
   disconnectedCallback() {
-    if (this._intervalTimeout) {
-      clearInterval(this._intervalTimeout);
-    }
+    this._stopInterval();
     this._updating = false;
     super.disconnectedCallback();
+  }
+
+  private _stopInterval(): void {
+    if (this._intervalTimeout) {
+      clearInterval(this._intervalTimeout);
+      this._intervalTimeout = undefined;
+    }
+  }
+
+  private _restartInterval(): void {
+    this._stopInterval();
+    if (this._config?.update_interval && this._interval) {
+      this._intervalTimeout = setInterval(() => this._updateOnInterval(), this._interval);
+    }
   }
 
   private _updateOnInterval(): void {
@@ -290,12 +300,12 @@ class ChartsCard extends LitElement {
   }
 
   private _reset() {
+    this._updating = false;
     if (this._apexChart) {
       this._apexChart.destroy();
       this._apexChart = undefined;
       this._loaded = false;
       this._dataLoaded = false;
-      this._updating = false;
       this._serverTimeOffset = 0;
       if (this._apexBrush) {
         this._apexBrush.destroy();
@@ -336,21 +346,25 @@ class ChartsCard extends LitElement {
           configDup.series[index] = mergeDeepConfig(allDup, serie);
         });
       }
-      if (configDup.update_interval) {
-        this._interval = validateInterval(configDup.update_interval, 'update_interval');
-      }
-      if (configDup.graph_span) {
-        this._graphSpan = validateInterval(configDup.graph_span, 'graph_span');
-      }
-      if (configDup.span?.offset) {
-        this._offset = validateOffset(configDup.span.offset, 'span.offset');
-      }
+      // setConfig can be called again on a card that is already displayed (dashboard editor,
+      // card wrappers updating a template): start from the defaults so that nothing set by the
+      // previous config survives in the new one.
+      this._interval = configDup.update_interval
+        ? validateInterval(configDup.update_interval, 'update_interval')
+        : undefined;
+      this._graphSpan = validateInterval(configDup.graph_span || DEFAULT_GRAPH_SPAN, 'graph_span');
+      this._offset = configDup.span?.offset ? validateOffset(configDup.span.offset, 'span.offset') : 0;
       if (configDup.span?.end && configDup.span?.start) {
         throw new Error(`span: Only one of 'start' or 'end' is allowed.`);
       }
-      if (configDup.brush?.selection_span) {
-        this._brushSelectionSpan = validateInterval(configDup.brush.selection_span, 'brush.selection_span');
-      }
+      this._brushSelectionSpan = configDup.brush?.selection_span
+        ? validateInterval(configDup.brush.selection_span, 'brush.selection_span')
+        : 0;
+      this._seriesOffset = [];
+      this._seriesTimeDelta = [];
+      this._headerColors = [];
+      this._headerState = [];
+      this._entities = [];
       configDup.series.forEach((serie, index) => {
         if (serie.offset) {
           this._seriesOffset[index] = validateOffset(serie.offset, `series[${index}].offset`);
@@ -359,9 +373,9 @@ class ChartsCard extends LitElement {
           this._seriesTimeDelta[index] = validateOffset(serie.time_delta, `series[${index}].time_delta`);
         }
       });
-      if (configDup.update_delay) {
-        this._updateDelay = validateInterval(configDup.update_delay, `update_delay`);
-      }
+      this._updateDelay = configDup.update_delay
+        ? validateInterval(configDup.update_delay, `update_delay`)
+        : DEFAULT_UPDATE_DELAY;
 
       this._config = mergeDeep(
         {
@@ -385,12 +399,7 @@ class ChartsCard extends LitElement {
             !serie.statistics &&
             !serie.offset
           );
-          if (!this._headerColors[index]) {
-            this._headerColors[index] = defColors[index % defColors.length];
-          }
-          if (serie.color) {
-            this._headerColors[index] = serie.color;
-          }
+          this._headerColors[index] = serie.color || defColors[index % defColors.length];
           serie.fill_raw = serie.fill_raw || DEFAULT_FILL_RAW;
           serie.extend_to = serie.extend_to !== undefined ? serie.extend_to : 'end';
           serie.type = this._config?.chart_type ? undefined : serie.type || DEFAULT_SERIE_TYPE;
@@ -505,8 +514,9 @@ class ChartsCard extends LitElement {
             [yaxis.min, yaxis.min_type] = this._getTypeOfMinMax(yaxis.min);
             [yaxis.max, yaxis.max_type] = this._getTypeOfMinMax(yaxis.max);
           });
+        } else {
+          this._yAxisConfig = undefined;
         }
-        this._headerColors = this._headerColors.slice(0, this._config?.series.length);
       }
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
     } catch (e: any) {
@@ -515,6 +525,9 @@ class ChartsCard extends LitElement {
     // A full teardown only happens when the card was already rendered: on the
     // initial configuration `_hass` isn't set yet, so this is a no-op.
     this._reset();
+    if (this.isConnected) this._restartInterval();
+    // Read the entities of the new config now instead of waiting for the next state change
+    if (this._hass) this.hass = this._hass;
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -853,14 +866,17 @@ class ChartsCard extends LitElement {
       this._updating = false;
       return;
     }
+    // If the chart is destroyed or replaced while this update runs, whoever did it has
+    // already reset _updating, and a new load may own it now: leave it alone then.
+    const chart = this._apexChart;
 
-    const { start, end } = this._getSpanDates();
-    const now = new Date();
-    this._lastUpdated = now;
-    const editMode = getLovelace()?.editMode;
-    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-    const caching = editMode === true ? false : this._config!.cache;
     try {
+      const { start, end } = this._getSpanDates();
+      const now = new Date();
+      this._lastUpdated = now;
+      const editMode = getLovelace()?.editMode;
+      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+      const caching = editMode === true ? false : this._config!.cache;
       const promise = this._graphs.map((graph, index) => {
         if (graph) graph.cache = caching;
         return graph?._updateHistory(
@@ -1071,8 +1087,9 @@ class ChartsCard extends LitElement {
       await Promise.all(chartUpdates);
     } catch (err) {
       log(err);
+    } finally {
+      if (this._apexChart === chart) this._updating = false;
     }
-    this._updating = false;
   }
 
   private _computeAnnotations(start: Date, end: Date, now: Date) {

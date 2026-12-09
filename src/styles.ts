@@ -177,19 +177,50 @@ export const stylesApex: CSSResultGroup = css`
   }
 
   /* The toolbar is disabled by default; these only take effect if a user
-     re-enables it via apex_config, preserving the card's prior HA theming. */
+     re-enables it via apex_config, preserving the card's prior HA theming.
+     ApexCharts 7.x paints the toolbar and its menu with fixed light colors
+     (no CSS variables for them yet), which made the icons unreadable on a
+     dark Home Assistant theme. */
+  .apexcharts-canvas .apexcharts-toolbar {
+    background: transparent;
+  }
+
   .apexcharts-canvas .apexcharts-menu-icon,
+  .apexcharts-canvas .apexcharts-measure-icon,
   .apexcharts-canvas .apexcharts-zoom-icon,
   .apexcharts-canvas .apexcharts-zoomin-icon,
   .apexcharts-canvas .apexcharts-zoomout-icon,
   .apexcharts-canvas .apexcharts-pan-icon,
   .apexcharts-canvas .apexcharts-reset-icon,
-  .apexcharts-canvas .apexcharts-selection-icon {
+  .apexcharts-canvas .apexcharts-selection-icon,
+  .apexcharts-canvas .apexcharts-toolbar-custom-icon {
     color: var(--primary-text-color);
   }
 
+  .apexcharts-canvas .apexcharts-measure-icon.apexcharts-selected,
+  .apexcharts-canvas .apexcharts-pan-icon.apexcharts-selected,
+  .apexcharts-canvas .apexcharts-reset-zoom-icon.apexcharts-selected,
+  .apexcharts-canvas .apexcharts-selection-icon.apexcharts-selected,
+  .apexcharts-canvas .apexcharts-zoom-icon.apexcharts-selected,
+  .apexcharts-canvas .apexcharts-menu-icon:hover,
+  .apexcharts-canvas .apexcharts-measure-icon:not(.apexcharts-selected):hover,
+  .apexcharts-canvas .apexcharts-pan-icon:not(.apexcharts-selected):hover,
+  .apexcharts-canvas .apexcharts-reset-icon:hover,
+  .apexcharts-canvas .apexcharts-selection-icon:not(.apexcharts-selected):hover,
+  .apexcharts-canvas .apexcharts-zoom-icon:not(.apexcharts-selected):hover,
+  .apexcharts-canvas .apexcharts-zoomin-icon:hover,
+  .apexcharts-canvas .apexcharts-zoomout-icon:hover {
+    color: var(--primary-color);
+  }
+
   .apexcharts-canvas .apexcharts-menu {
-    background: var(--primary-background-color);
+    background: var(--card-background-color);
+    border-color: var(--divider-color);
+    color: var(--primary-text-color);
+  }
+
+  .apexcharts-canvas .apexcharts-menu-item:hover {
+    background: var(--secondary-background-color);
   }
 
   /* spinner */
