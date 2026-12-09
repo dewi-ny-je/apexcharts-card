@@ -48,6 +48,13 @@ export interface ChartCardExternalConfig {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   grid_options?: any;
   disabled?: boolean;
+  // Linked Lovelace (https://github.com/daredoes/linked-lovelace-ui) adds these to the card's
+  // config: the card doesn't use them but must not reject them
+  ll_template?: string;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ll_context?: any;
+  ll_key?: string;
+  ll_priority?: number;
   index?: number;
   view_index?: number;
   brush?: ChartCardBrushExtConfig;
