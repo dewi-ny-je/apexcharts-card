@@ -153,7 +153,7 @@ export const stylesApex: CSSResultGroup = css`
   }
 
   /* Home Assistant theme overrides for ApexCharts' own stylesheet.
-     ApexCharts (5.x and later, verified on 7.4) detects the shadow root and injects its full, current
+     ApexCharts (5.x and later, verified on 8.10) detects the shadow root and injects its full, current
      apexcharts.css (and the legend CSS) there itself, so the card no longer
      carries a copy of it. We only remap ApexCharts' palette to Home Assistant
      theme variables; the \`.apexcharts-canvas\` prefix keeps these overrides

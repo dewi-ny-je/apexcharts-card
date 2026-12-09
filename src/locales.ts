@@ -1,4 +1,5 @@
 import * as ar from 'apexcharts/dist/locales/ar.json';
+import * as az from 'apexcharts/dist/locales/az.json';
 import * as be_cyrl from 'apexcharts/dist/locales/be-cyrl.json';
 import * as be_latn from 'apexcharts/dist/locales/be-latn.json';
 import * as bg from 'apexcharts/dist/locales/bg.json';
@@ -10,6 +11,7 @@ import * as el from 'apexcharts/dist/locales/el.json';
 import * as en from 'apexcharts/dist/locales/en.json';
 import * as es from 'apexcharts/dist/locales/es.json';
 import * as et from 'apexcharts/dist/locales/et.json';
+import * as eu from 'apexcharts/dist/locales/eu.json';
 import * as fa from 'apexcharts/dist/locales/fa.json';
 import * as fi from 'apexcharts/dist/locales/fi.json';
 import * as fr from 'apexcharts/dist/locales/fr.json';
@@ -39,6 +41,7 @@ import * as sl from 'apexcharts/dist/locales/sl.json';
 import * as sq from 'apexcharts/dist/locales/sq.json';
 import * as sr from 'apexcharts/dist/locales/sr.json';
 import * as sv from 'apexcharts/dist/locales/sv.json';
+import * as tg from 'apexcharts/dist/locales/tg.json';
 import * as th from 'apexcharts/dist/locales/th.json';
 import * as tr from 'apexcharts/dist/locales/tr.json';
 import * as uk from 'apexcharts/dist/locales/uk.json';
@@ -49,6 +52,7 @@ import * as zh_tw from 'apexcharts/dist/locales/zh-tw.json';
 export function getLocales(): Record<string, unknown> {
   return {
     ar: ar,
+    az: az,
     'be-cyrl': be_cyrl,
     'be-latn': be_latn,
     bg: bg,
@@ -60,6 +64,7 @@ export function getLocales(): Record<string, unknown> {
     en: en,
     es: es,
     et: et,
+    eu: eu,
     fa: fa,
     fi: fi,
     fr: fr,
@@ -89,6 +94,7 @@ export function getLocales(): Record<string, unknown> {
     sq: sq,
     sr: sr,
     sv: sv,
+    tg: tg,
     th: th,
     tr: tr,
     uk: uk,
