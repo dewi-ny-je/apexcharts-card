@@ -1,8 +1,8 @@
 import typescript from 'rollup-plugin-typescript2';
 import commonjs from '@rollup/plugin-commonjs';
 import nodeResolve from '@rollup/plugin-node-resolve';
-import babel from '@rollup/plugin-babel';
-import { terser } from 'rollup-plugin-terser';
+import { getBabelOutputPlugin } from '@rollup/plugin-babel';
+import terser from '@rollup/plugin-terser';
 import serve from 'rollup-plugin-serve';
 import json from '@rollup/plugin-json';
 
@@ -20,23 +20,30 @@ const serveopts = {
 };
 
 const plugins = [
-  nodeResolve({}),
+  nodeResolve({ browser: true }),
   commonjs(),
   typescript(),
   json(),
-  babel({
-    exclude: 'node_modules/**',
-    babelHelpers: 'bundled',
+  // Transpile the whole bundle, dependencies included (ApexCharts and Lit ship recent syntax), for every
+  // browser that can load the card: it is loaded as a module. Classes stay classes: Lit and custom elements
+  // need them.
+  getBabelOutputPlugin({
     babelrc: false,
+    configFile: false,
+    compact: false,
     presets: [
-      '@babel/preset-env',
-      {
-        useBuiltIns: 'entry',
-        targets: '> 0.25%, not dead',
-      },
+      [
+        '@babel/preset-env',
+        {
+          targets: 'supports es6-module',
+          modules: false,
+          bugfixes: true,
+        },
+      ],
     ],
   }),
-  dev && serve(serveopts),
+  // eslint-disable-next-line no-undef
+  dev && !process.env.NO_SERVE && serve(serveopts),
   !dev &&
     terser({
       format: {

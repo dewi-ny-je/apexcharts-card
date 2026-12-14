@@ -1,14 +1,10 @@
-/* eslint-disable @typescript-eslint/no-non-null-assertion */
-/* eslint-disable max-classes-per-file */
-import type { Ripple } from '@material/mwc-ripple';
 import { noChange } from 'lit';
 import { AttributePart, directive, Directive, DirectiveParameters } from 'lit/directive.js';
 import { fireEvent } from './fire-event';
 import { deepEqual } from './deep-equal';
 import { ActionHandlerOptions } from './types';
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const isTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0 || (navigator as any).msMaxTouchPoints > 0;
+const isTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
 
 interface ActionHandler extends HTMLElement {
   holdTime: number;
@@ -32,8 +28,6 @@ declare global {
 class ActionHandler extends HTMLElement implements ActionHandler {
   public holdTime = 500;
 
-  public ripple: Ripple;
-
   protected timer?: number;
 
   protected held = false;
@@ -42,23 +36,20 @@ class ActionHandler extends HTMLElement implements ActionHandler {
 
   private dblClickTimeout?: number;
 
-  constructor() {
-    super();
-    this.ripple = document.createElement('mwc-ripple');
-  }
-
   public connectedCallback() {
+    // Same hold indicator as Home Assistant's own action handler: a circle that grows under the pointer
     Object.assign(this.style, {
       position: 'fixed',
       width: isTouch ? '100px' : '50px',
       height: isTouch ? '100px' : '50px',
-      transform: 'translate(-50%, -50%)',
+      transform: 'translate(-50%, -50%) scale(0)',
       pointerEvents: 'none',
       zIndex: '999',
+      background: 'var(--primary-color)',
+      opacity: '0.2',
+      borderRadius: '50%',
+      transition: 'transform 180ms ease-in-out',
     });
-
-    this.appendChild(this.ripple);
-    this.ripple.primary = true;
 
     ['touchcancel', 'mouseout', 'mouseup', 'touchmove', 'mousewheel', 'wheel', 'scroll'].forEach((ev) => {
       document.addEventListener(
@@ -82,26 +73,22 @@ class ActionHandler extends HTMLElement implements ActionHandler {
     }
 
     if (element.actionHandler) {
-      element.removeEventListener('touchstart', element.actionHandler.start!);
-      element.removeEventListener('touchend', element.actionHandler.end!);
-      element.removeEventListener('touchcancel', element.actionHandler.end!);
-
-      element.removeEventListener('mousedown', element.actionHandler.start!);
-      element.removeEventListener('click', element.actionHandler.end!);
-
-      element.removeEventListener('keyup', element.actionHandler.handleEnter!);
+      const { start, end, handleEnter } = element.actionHandler;
+      if (start) {
+        element.removeEventListener('touchstart', start);
+        element.removeEventListener('mousedown', start);
+      }
+      if (end) {
+        element.removeEventListener('touchend', end);
+        element.removeEventListener('touchcancel', end);
+        element.removeEventListener('click', end);
+      }
+      if (handleEnter) element.removeEventListener('keyup', handleEnter);
     } else {
+      // A long press opens no context menu
       element.addEventListener('contextmenu', (ev: Event) => {
-        const e = ev || window.event;
-        if (e.preventDefault) {
-          e.preventDefault();
-        }
-        if (e.stopPropagation) {
-          e.stopPropagation();
-        }
-        e.cancelBubble = true;
-        e.returnValue = false;
-        return false;
+        ev.preventDefault();
+        ev.stopPropagation();
       });
     }
 
@@ -113,15 +100,7 @@ class ActionHandler extends HTMLElement implements ActionHandler {
 
     element.actionHandler.start = (ev: Event) => {
       this.cancelled = false;
-      let x;
-      let y;
-      if ((ev as TouchEvent).touches) {
-        x = (ev as TouchEvent).touches[0].clientX;
-        y = (ev as TouchEvent).touches[0].clientY;
-      } else {
-        x = (ev as MouseEvent).clientX;
-        y = (ev as MouseEvent).clientY;
-      }
+      const { clientX: x, clientY: y } = (ev as TouchEvent).touches?.[0] ?? (ev as MouseEvent);
 
       if (options.hasHold) {
         this.held = false;
@@ -166,10 +145,10 @@ class ActionHandler extends HTMLElement implements ActionHandler {
     };
 
     element.actionHandler.handleEnter = (ev: KeyboardEvent) => {
-      if (ev.keyCode !== 13) {
+      if (ev.key !== 'Enter') {
         return;
       }
-      (ev.currentTarget as ActionHandlerElement).actionHandler!.end!(ev);
+      (ev.currentTarget as ActionHandlerElement).actionHandler?.end?.(ev);
     };
 
     element.addEventListener('touchstart', element.actionHandler.start, {
@@ -190,51 +169,35 @@ class ActionHandler extends HTMLElement implements ActionHandler {
     Object.assign(this.style, {
       left: `${x}px`,
       top: `${y}px`,
-      display: null,
+      transform: 'translate(-50%, -50%) scale(1)',
     });
-    this.ripple.disabled = false;
-    this.ripple.startPress();
-    this.ripple.unbounded = true;
   }
 
   private stopAnimation() {
-    this.ripple.endPress();
-    this.ripple.disabled = true;
-    this.style.display = 'none';
+    Object.assign(this.style, {
+      left: null,
+      top: null,
+      transform: 'translate(-50%, -50%) scale(0)',
+    });
   }
 }
 
 customElements.define('apexcharts-card-action-handler', ActionHandler);
 
-const getActionHandler = (): ActionHandler => {
-  const body = document.body;
-  if (body.querySelector('apexcharts-card-action-handler')) {
-    return body.querySelector('apexcharts-card-action-handler') as ActionHandler;
-  }
-
-  const actionhandler = document.createElement('apexcharts-card-action-handler');
-  body.appendChild(actionhandler);
-
-  return actionhandler as ActionHandler;
-};
-
-// eslint-disable-next-line @typescript-eslint/explicit-module-boundary-types
-export const actionHandlerBind = (element: ActionHandlerElement, options?: ActionHandlerOptions) => {
-  const actionhandler: ActionHandler = getActionHandler();
-  if (!actionhandler) {
-    return;
-  }
-  actionhandler.bind(element, options);
-};
+// The one hold indicator of the page, shared by every card
+const getActionHandler = (): ActionHandler =>
+  document.body.querySelector('apexcharts-card-action-handler') ??
+  document.body.appendChild(document.createElement('apexcharts-card-action-handler'));
 
 export const actionHandler = directive(
   class extends Directive {
     update(part: AttributePart, [options]: DirectiveParameters<this>) {
-      actionHandlerBind(part.element as ActionHandlerElement, options);
+      getActionHandler().bind(part.element as ActionHandlerElement, options);
       return noChange;
     }
 
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars, @typescript-eslint/no-empty-function
+    // Never called: its parameters give the directive's (DirectiveParameters)
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
     render(_options?: ActionHandlerOptions) {}
   },
 );

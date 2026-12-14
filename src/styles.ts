@@ -12,9 +12,15 @@ export const stylesApex: CSSResultGroup = css`
 
   .wrapper {
     display: grid;
-    grid-template-areas: 'header' 'graph';
-    grid-template-columns: 1fr;
-    grid-template-rows: min-content 1fr;
+    grid-template-areas: 'header' 'range' 'graph';
+    /* minmax(0, …): a plain 1fr can't get narrower than its widest item, so a range selector wider than
+       the card would make the column, and the chart in it, wider than the card */
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: min-content min-content 1fr;
+  }
+  .wrapper.range-bottom {
+    grid-template-areas: 'header' 'graph' 'range';
+    grid-template-rows: min-content 1fr min-content;
   }
   ha-card.section .wrapper {
     height: 100%;
@@ -25,14 +31,12 @@ export const stylesApex: CSSResultGroup = css`
   #graph-wrapper {
     height: 100%;
     grid-area: graph;
-    /* Grid items default to min-width: auto, so they refuse to shrink below
-       their content. ApexCharts sizes its canvas in pixels from the width it
-       measured, so without this the track ratchets: once the chart has been
-       laid out at a wider width (a wider column, an open sidebar, the
-       edit-mode preview) the wrapper keeps that width for good, the chart's
-       ResizeObserver never sees a shrink, and the overflow: hidden on ha-card
-       simply clips the right-hand part of the plot. */
+    /* A grid item doesn't shrink below its content by default: without this, a chart drawn wider once
+       keeps that width and the card cuts off its right side */
     min-width: 0;
+    /* The chart's width must not count in the width of a column sized by its content (sidebar view): ApexCharts
+       empties the chart at every redraw, so that column would shrink and grow back at every update (#1213) */
+    contain: inline-size;
   }
   ha-card.section #graph-wrapper {
     min-height: 0;
@@ -92,9 +96,138 @@ export const stylesApex: CSSResultGroup = css`
     position: relative;
   }
 
+  /* range_selector: no flex gap, which older browsers lack (margins instead) */
+  #range {
+    grid-area: range;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    padding: 4px 12px 0px;
+  }
+  #range > * {
+    margin: 2px 4px;
+  }
+  #range.align-start {
+    justify-content: flex-start;
+  }
+  #range.align-center {
+    justify-content: center;
+  }
+  #range.align-end {
+    justify-content: flex-end;
+  }
+  #range.align-end > .range-nav {
+    margin-right: auto;
+  }
+  #header__top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+  }
+  #header__top > #header__title {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  #header__top > #range {
+    padding: 0px 16px 5px 0px;
+    margin-left: auto;
+  }
+  .range-nav {
+    display: flex;
+    align-items: center;
+  }
+  .range-arrow {
+    width: 32px;
+    height: 32px;
+    padding: 0px;
+    border: 0px;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--primary-text-color);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .range-arrow:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+  .range-label {
+    min-width: 7em;
+    padding: 0px 4px;
+    text-align: center;
+    white-space: nowrap;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--primary-text-color);
+  }
+  .range-presets {
+    display: inline-flex;
+    border: 1px solid var(--divider-color);
+    border-radius: 16px;
+    overflow: hidden;
+  }
+  .range-preset {
+    height: 30px;
+    min-width: 36px;
+    padding: 0px 10px;
+    border: 0px;
+    background: transparent;
+    color: var(--primary-text-color);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .range-preset + .range-preset {
+    border-left: 1px solid var(--divider-color);
+  }
+  .range-preset.active {
+    background: var(--primary-color);
+    color: var(--text-primary-color, #fff);
+  }
+  .range-preset ha-icon {
+    --mdc-icon-size: 18px;
+  }
+  .range-arrow:hover:not(:disabled),
+  .range-preset:hover:not(.active) {
+    background: rgba(127, 127, 127, 0.15);
+  }
+  .range-select {
+    height: 32px;
+    padding: 0px 8px;
+    border: 1px solid var(--divider-color);
+    border-radius: 8px;
+    background: var(--card-background-color);
+    color: var(--primary-text-color);
+    font-family: inherit;
+    font-size: 13px;
+  }
+  .range-arrow:focus-visible,
+  .range-preset:focus-visible,
+  .range-select:focus-visible {
+    outline: 2px solid var(--primary-color);
+    outline-offset: 1px;
+  }
+
+  /* The hover/press ripple fills its element: grow it by a few pixels around the content (padding),
+     and take them back with a negative margin so the layout doesn't move */
   #header__title.actions,
   #states__state.actions {
     cursor: pointer;
+    border-radius: 8px;
+    padding: 4px;
+  }
+  #header__title.actions {
+    margin: -4px -4px 1px;
+  }
+  #states__state.actions {
+    margin: 1px;
   }
 
   #header__title.disabled,
@@ -152,48 +285,51 @@ export const stylesApex: CSSResultGroup = css`
     opacity: 0.5;
   }
 
-  /* Home Assistant theme overrides for ApexCharts' own stylesheet.
-     ApexCharts (5.x and later, verified on 8.10) detects the shadow root and injects its full, current
-     apexcharts.css (and the legend CSS) there itself, so the card no longer
-     carries a copy of it. We only remap ApexCharts' palette to Home Assistant
-     theme variables; the \`.apexcharts-canvas\` prefix keeps these overrides
-     ahead of the injected defaults regardless of stylesheet ordering. */
-  .apexcharts-canvas .apexcharts-tooltip {
+  /*
+   * ApexCharts injects its own stylesheet in the card's shadow root. These
+   * rules only map its colors onto the Home Assistant theme, mostly through
+   * the CSS variables ApexCharts exposes for that.
+   */
+  .apexcharts-tooltip.apexcharts-theme-light {
     --apx-tt-bg: var(--card-background-color);
+    --apx-tt-border: var(--divider-color);
     --apx-tt-color: var(--primary-text-color);
     --apx-tt-color-muted: var(--secondary-text-color);
-    --apx-tt-border: var(--divider-color);
   }
 
-  .apexcharts-canvas .apexcharts-tooltip-title {
-    background: var(--primary-background-color);
+  /* The open, high, low and close of a candle: one per row, the labels not bold like the values */
+  .candle-tooltip {
+    display: inline-grid;
+    grid-template-columns: auto auto;
+    column-gap: 6px;
+    vertical-align: top;
   }
 
-  .apexcharts-canvas .apexcharts-xaxistooltip,
-  .apexcharts-canvas .apexcharts-yaxistooltip {
+  .candle-tooltip > span {
+    font-weight: normal;
+  }
+
+  .apexcharts-xaxistooltip,
+  .apexcharts-yaxistooltip {
     --apx-axt-bg: var(--card-background-color);
-    --apx-axt-color: var(--primary-text-color);
     --apx-axt-border: var(--divider-color);
+    --apx-axt-color: var(--primary-text-color);
   }
 
-  /* The toolbar is disabled by default; these only take effect if a user
-     re-enables it via apex_config, preserving the card's prior HA theming.
-     ApexCharts 7.x paints the toolbar and its menu with fixed light colors
-     (no CSS variables for them yet), which made the icons unreadable on a
-     dark Home Assistant theme. */
-  .apexcharts-canvas .apexcharts-toolbar {
-    background: transparent;
+  .apexcharts-toolbar {
+    --apx-toolbar-bg: transparent;
+    z-index: 1;
   }
 
-  .apexcharts-canvas .apexcharts-menu-icon,
-  .apexcharts-canvas .apexcharts-measure-icon,
-  .apexcharts-canvas .apexcharts-zoom-icon,
-  .apexcharts-canvas .apexcharts-zoomin-icon,
-  .apexcharts-canvas .apexcharts-zoomout-icon,
-  .apexcharts-canvas .apexcharts-pan-icon,
-  .apexcharts-canvas .apexcharts-reset-icon,
-  .apexcharts-canvas .apexcharts-selection-icon,
-  .apexcharts-canvas .apexcharts-toolbar-custom-icon {
+  .apexcharts-menu-icon,
+  .apexcharts-measure-icon,
+  .apexcharts-pan-icon,
+  .apexcharts-reset-icon,
+  .apexcharts-selection-icon,
+  .apexcharts-toolbar-custom-icon,
+  .apexcharts-zoom-icon,
+  .apexcharts-zoomin-icon,
+  .apexcharts-zoomout-icon {
     color: var(--primary-text-color);
   }
 
@@ -202,25 +338,22 @@ export const stylesApex: CSSResultGroup = css`
   .apexcharts-canvas .apexcharts-reset-zoom-icon.apexcharts-selected,
   .apexcharts-canvas .apexcharts-selection-icon.apexcharts-selected,
   .apexcharts-canvas .apexcharts-zoom-icon.apexcharts-selected,
-  .apexcharts-canvas .apexcharts-menu-icon:hover,
-  .apexcharts-canvas .apexcharts-measure-icon:not(.apexcharts-selected):hover,
-  .apexcharts-canvas .apexcharts-pan-icon:not(.apexcharts-selected):hover,
-  .apexcharts-canvas .apexcharts-reset-icon:hover,
-  .apexcharts-canvas .apexcharts-selection-icon:not(.apexcharts-selected):hover,
-  .apexcharts-canvas .apexcharts-zoom-icon:not(.apexcharts-selected):hover,
-  .apexcharts-canvas .apexcharts-zoomin-icon:hover,
-  .apexcharts-canvas .apexcharts-zoomout-icon:hover {
+  .apexcharts-theme-light .apexcharts-menu-icon:hover,
+  .apexcharts-theme-light .apexcharts-measure-icon:not(.apexcharts-selected):hover,
+  .apexcharts-theme-light .apexcharts-pan-icon:not(.apexcharts-selected):hover,
+  .apexcharts-theme-light .apexcharts-reset-icon:hover,
+  .apexcharts-theme-light .apexcharts-selection-icon:not(.apexcharts-selected):hover,
+  .apexcharts-theme-light .apexcharts-zoom-icon:not(.apexcharts-selected):hover,
+  .apexcharts-theme-light .apexcharts-zoomin-icon:hover,
+  .apexcharts-theme-light .apexcharts-zoomout-icon:hover {
     color: var(--primary-color);
   }
 
-  .apexcharts-canvas .apexcharts-menu {
-    background: var(--card-background-color);
-    border-color: var(--divider-color);
-    color: var(--primary-text-color);
-  }
-
-  .apexcharts-canvas .apexcharts-menu-item:hover {
-    background: var(--secondary-background-color);
+  .apexcharts-menu {
+    --apx-menu-bg: var(--card-background-color);
+    --apx-menu-fg: var(--primary-text-color);
+    --apx-menu-border: var(--divider-color);
+    --apx-menu-hover: var(--secondary-background-color);
   }
 
   /* spinner */

@@ -1,44 +1,48 @@
-import { HassEntities, HassEntity } from 'home-assistant-js-websocket';
-import { compress as lzStringCompress, decompress as lzStringDecompress } from 'lz-string';
-import { ChartCardConfig, EntityCachePoints } from './types';
+import { HassEntityState } from 'home-assistant-js-websocket';
+import { ChartCardConfig, ChartCardSeriesShowConfig } from './types';
 import { TinyColor } from '@ctrl/tinycolor';
 import parse from 'parse-duration';
-import { ChartCardExternalConfig, ChartCardPrettyTime, ChartCardSeriesExternalConfig } from './types-config';
-import { DEFAULT_FLOAT_PRECISION, DEFAULT_MAX, DEFAULT_MIN, moment, NO_VALUE } from './const';
-import { formatNumber } from './format-number';
-import { FrontendLocaleData, HomeAssistant, TimeZone } from './types-ha';
-
-export function compress(data: unknown): string {
-  return lzStringCompress(JSON.stringify(data));
-}
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function decompress(data: unknown | undefined): any | undefined {
-  if (data !== undefined && typeof data === 'string') {
-    const dec = lzStringDecompress(data);
-    return dec && JSON.parse(dec);
-  }
-  return data;
-}
-
-export function getMilli(hours: number): number {
-  return hours * 60 ** 2 * 10 ** 3;
-}
+import {
+  ChartCardExternalConfig,
+  ChartCardPrettyTime,
+  ChartCardSeriesExternalConfig,
+  ChartCardSeriesShowConfigExt,
+  EntityNameItem,
+} from './types-config';
+import {
+  DEFAULT_FLOAT_PRECISION,
+  DEFAULT_MAX,
+  DEFAULT_MIN,
+  DEFAULT_SHOW_IN_CHART,
+  DEFAULT_SHOW_IN_HEADER,
+  DEFAULT_SHOW_IN_LEGEND,
+  DEFAULT_SHOW_LEGEND_VALUE,
+  DEFAULT_SHOW_NAME_IN_HEADER,
+  DEFAULT_SHOW_NULL_IN_HEADER,
+  DEFAULT_SHOW_OFFSET_IN_NAME,
+  DEFAULT_SHOW_UNIT,
+  DEFAULT_SHOW_ZERO_IN_HEADER,
+  moment,
+  NO_VALUE,
+} from './const';
+import { formatNumber, FrontendLocaleData, HomeAssistant } from 'custom-card-helpers';
+import { QUOTE_DECIMAL } from './types-ha';
 
 export function log(message: unknown): void {
-  // eslint-disable-next-line no-console
   console.warn('apexcharts-card: ', message);
 }
 
 /**
  * Performs a deep merge of `source` into `target`.
  * Mutates `target` only but not its objects and arrays.
+ * Arrays are not merged: an array in `source` replaces the value in `target`,
+ * like ApexCharts does with its own options.
  *
  * @author inspired by [jhildenbiddle](https://stackoverflow.com/a/48218209).
  */
-// eslint-disable-next-line @typescript-eslint/explicit-module-boundary-types, @typescript-eslint/no-explicit-any
-export function mergeDeep(target: any, source: any): any {
-  const isObject = (obj) => obj && typeof obj === 'object';
+export function mergeDeep(target: unknown, source: unknown): unknown {
+  const isObject = (obj: unknown): obj is Record<string, unknown> =>
+    !!obj && typeof obj === 'object' && !Array.isArray(obj);
 
   if (!isObject(target) || !isObject(source)) {
     return source;
@@ -48,8 +52,8 @@ export function mergeDeep(target: any, source: any): any {
     const targetValue = target[key];
     const sourceValue = source[key];
 
-    if (Array.isArray(targetValue) && Array.isArray(sourceValue)) {
-      target[key] = targetValue.concat(sourceValue);
+    if (Array.isArray(sourceValue)) {
+      target[key] = [...sourceValue];
     } else if (isObject(targetValue) && isObject(sourceValue)) {
       target[key] = mergeDeep(Object.assign({}, targetValue), sourceValue);
     } else {
@@ -60,27 +64,81 @@ export function mergeDeep(target: any, source: any): any {
   return target;
 }
 
+// Whether Home Assistant's `version` (`2025.11.0`, `2026.1.0b2`, ...) is at least `major`.`minor`
+export function atLeastVersion(version: string, major: number, minor: number): boolean {
+  const [haMajor, haMinor] = version.split('.', 2).map(Number);
+  return haMajor > major || (haMajor === major && haMinor >= minor);
+}
+
+// The name of an entity the way the Home Assistant cards show it: built from the entity, device, area and floor
+// names, or from the parts in `name`. Home Assistant knows `formatEntityName` with parts since 2025.11: before
+// that, the friendly name. Parts that are all text need no entity.
+export function formatEntityName(
+  hass: HomeAssistant | undefined,
+  entity: HassEntityState | undefined,
+  name: EntityNameItem | EntityNameItem[] | undefined,
+): string {
+  const items = name === undefined ? undefined : Array.isArray(name) ? name : [name];
+  if (items?.length && items.every((item) => item.type === 'text')) {
+    return items.map((item) => (item as { text: string }).text).join(' ');
+  }
+  if (!entity) return '';
+  if (hass?.formatEntityName && hass.config?.version && atLeastVersion(hass.config.version, 2025, 11)) {
+    // HA's EntityNameItem lists the same parts
+    return hass.formatEntityName(entity, items as Parameters<typeof hass.formatEntityName>[1]) || '';
+  }
+  return entity.attributes?.friendly_name || entity.entity_id || '';
+}
+
+// The name of a series: its `name` text as is, else built by Home Assistant from the parts in `name`, or the way the
+// Home Assistant cards name the entity when there's no `name`
 export function computeName(
   index: number,
   series: ChartCardSeriesExternalConfig[] | undefined,
-  entities: (HassEntity | undefined)[] | HassEntities | undefined = undefined,
-  entity: HassEntity | undefined = undefined,
+  hass: HomeAssistant | undefined,
+  entity: HassEntityState | undefined,
 ): string {
-  if (!series || (!entities && !entity)) return '';
-  let name = '';
-  if (entity) {
-    name = series[index].name || entity.attributes?.friendly_name || entity.entity_id || '';
-  } else if (entities) {
-    name = series[index].name || entities[index]?.attributes?.friendly_name || entities[index]?.entity_id || '';
-  }
-  return name + (series[index].show?.offset_in_name && series[index].offset ? ` (${series[index].offset})` : '');
+  const serie = series?.[index];
+  if (!serie) return '';
+  const name =
+    typeof serie.name === 'string' ? serie.name || formatEntityName(hass, entity, undefined) : formatEntityName(hass, entity, serie.name);
+  if (!name) return '';
+  return name + (serie.show?.offset_in_name && serie.offset ? ` (${serie.offset})` : '');
+}
+
+// ApexCharts finds series by name (y-axis `seriesName`, `hideSeries`), so the names it gets must be unique.
+// A repeated name gets zero-width spaces appended: it still looks the same in the legend and the tooltip.
+export function uniqueSeriesNames(names: string[]): string[] {
+  const seen = new Set<string>();
+  return names.map((name) => {
+    let unique = name;
+    while (seen.has(unique)) unique += '\u200B';
+    seen.add(unique);
+    return unique;
+  });
+}
+
+// The names ApexCharts knows the series by, made unique
+export function seriesNames(series: ChartCardSeriesExternalConfig[], hass: HomeAssistant | undefined): string[] {
+  return uniqueSeriesNames(series.map((serie, index) => computeName(index, series, hass, serie.entity ? hass?.states[serie.entity] : undefined)));
+}
+
+// The series sent to the chart on each update, with their names and whether they are `hidden`: an update without
+// `hidden` makes ApexCharts go back to the series' first one, which `hidden_by_default` sets.
+// `hidden` lists the positions of the series hidden in the chart now (see `hiddenSeries`).
+export function seriesUpdates<T extends object>(
+  series: T[],
+  names: string[],
+  hidden: number[],
+): (T & { name: string; hidden: boolean })[] {
+  return series.map((serie, index) => ({ ...serie, name: names[index], hidden: hidden.includes(index) }));
 }
 
 export function computeUom(
   index: number,
   series: ChartCardSeriesExternalConfig[] | undefined,
-  entities: HassEntity[] | undefined[] | undefined = undefined,
-  entity: HassEntity | undefined = undefined,
+  entities: HassEntityState[] | undefined[] | undefined = undefined,
+  entity: HassEntityState | undefined = undefined,
 ): string {
   if (!series || (!entities && !entity)) return '';
   if (entity) {
@@ -89,25 +147,6 @@ export function computeUom(
     return series[index].unit || entities[index]?.attributes?.unit_of_measurement || '';
   }
   return '';
-}
-
-export function computeColors(colors: string[] | undefined): string[] {
-  if (!colors) return [];
-  return colors.map((color) => {
-    return computeColor(color);
-  });
-}
-
-export function computeColor(color: string): string {
-  if (color[0] === '#') {
-    return new TinyColor(color).toHexString();
-  } else if (color.substring(0, 3) === 'var') {
-    return new TinyColor(
-      window.getComputedStyle(document.documentElement).getPropertyValue(color.substring(4).slice(0, -1)).trim(),
-    ).toHexString();
-  } else {
-    return new TinyColor(color).toHexString();
-  }
 }
 
 export function computeTextColor(backgroundColor: string): string {
@@ -134,13 +173,12 @@ export function validateOffset(interval: string, prefix: string): number {
   return validateInterval(interval, prefix);
 }
 
-export function offsetData(data: EntityCachePoints, offset: number | undefined): EntityCachePoints {
-  if (offset) {
-    return data.map((entry) => {
-      return [entry[0] - offset, entry[1]];
-    });
-  }
-  return data;
+// `data` moved to where each point is drawn, without the points `drawnAt` has no date for
+export function offsetData<T = number | null>(data: [number, T][], drawnAt: (ts: number) => number | undefined): [number, T][] {
+  return data.flatMap(([ts, value]) => {
+    const x = drawnAt(ts);
+    return x === undefined ? [] : [[x, value] as [number, T]];
+  });
 }
 
 export function prettyPrintTime(value: string | number | null, unit: ChartCardPrettyTime): string {
@@ -154,57 +192,66 @@ export function getPercentFromValue(value: number, min: number | undefined, max:
   return ((value - lMin) * 100) / (lMax - lMin);
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function getLovelace(): any | null {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let root: any = document.querySelector('home-assistant');
-  root = root && root.shadowRoot;
-  root = root && root.querySelector('home-assistant-main');
-  root = root && root.shadowRoot;
-  root = root && root.querySelector('app-drawer-layout partial-panel-resolver, ha-drawer partial-panel-resolver');
-  root = (root && root.shadowRoot) || root;
-  root = root && root.querySelector('ha-panel-lovelace');
-  root = root && root.shadowRoot;
-  root = root && root.querySelector('hui-root');
-  return (root && root.lovelace) || null;
+// The parts of Home Assistant's dashboard object that the card reads
+export interface Lovelace {
+  config: { apexcharts_card_templates?: Record<string, unknown> };
+  editMode?: boolean;
+}
+
+export function getLovelace(): Lovelace | null {
+  let root: Element | ShadowRoot | null | undefined = document.querySelector('home-assistant');
+  root = root?.shadowRoot;
+  root = root?.querySelector('home-assistant-main');
+  root = root?.shadowRoot;
+  root = root?.querySelector('app-drawer-layout partial-panel-resolver, ha-drawer partial-panel-resolver');
+  root = (root instanceof Element && root.shadowRoot) || root;
+  root = root?.querySelector('ha-panel-lovelace');
+  root = root?.shadowRoot;
+  const huiRoot = root?.querySelector('hui-root') as (Element & { lovelace?: Lovelace }) | null | undefined;
+  return huiRoot?.lovelace || null;
+}
+
+const HEX_RGB_A_REGEX = /^#([0-9a-f]{6})([0-9a-f]{2})?$/i;
+
+// [r, g, b, a] of a #rrggbb or #rrggbbaa color, 0 to 255; undefined for anything else.
+function hexChannels(color: string): number[] | undefined {
+  const match = HEX_RGB_A_REGEX.exec(color);
+  if (!match) return undefined;
+  const hex = match[1] + (match[2] ?? 'ff');
+  return [0, 2, 4, 6].map((i) => parseInt(hex.substring(i, i + 2), 16));
 }
 
 export function interpolateColor(a: string, b: string, factor: number): string {
-  const ah = +a.replace('#', '0x');
-  const ar = ah >> 16;
-  const ag = (ah >> 8) & 0xff;
-  const ab = ah & 0xff;
-  const bh = +b.replace('#', '0x');
-  const br = bh >> 16;
-  const bg = (bh >> 8) & 0xff;
-  const bb = bh & 0xff;
-  const rr = ar + factor * (br - ar);
-  const rg = ag + factor * (bg - ag);
-  const rb = ab + factor * (bb - ab);
-
-  return `#${(((1 << 24) + (rr << 16) + (rg << 8) + rb) | 0).toString(16).slice(1)}`;
+  const from = hexChannels(a);
+  const to = hexChannels(b);
+  if (!from || !to) {
+    // Both colors must be plain hex values to be interpolated (see computeColor()).
+    return a;
+  }
+  const [r, g, bl, alpha] = from.map((channel, i) => Math.trunc(channel + factor * (to[i] - channel)));
+  const hex = (channel: number) => channel.toString(16).padStart(2, '0');
+  return `#${hex(r)}${hex(g)}${hex(bl)}${alpha === 255 ? '' : hex(alpha)}`;
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/explicit-module-boundary-types
-export function mergeConfigTemplates(ll: any, config: ChartCardExternalConfig): ChartCardExternalConfig {
+export function mergeConfigTemplates(ll: Lovelace | null, config: ChartCardExternalConfig): ChartCardExternalConfig {
   const tpl = config.config_templates;
   if (!tpl) return config;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let result: any = {};
+  let result: unknown = {};
   const tpls = tpl && Array.isArray(tpl) ? tpl : [tpl];
   tpls?.forEach((template) => {
-    if (!ll.config.apexcharts_card_templates?.[template])
-      throw new Error(`apexchart-card template '${template}' is missing from your config!`);
-    const res = mergeConfigTemplates(ll, JSON.parse(JSON.stringify(ll.config.apexcharts_card_templates[template])));
+    const templateConfig = ll?.config.apexcharts_card_templates?.[template];
+    if (!templateConfig) throw new Error(`apexchart-card template '${template}' is missing from your config!`);
+    const res = mergeConfigTemplates(ll, JSON.parse(JSON.stringify(templateConfig)));
     result = mergeDeepConfig(result, res);
   });
   result = mergeDeepConfig(result, config);
   return result as ChartCardExternalConfig;
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/explicit-module-boundary-types
-export function mergeDeepConfig(target: any, source: any): any {
-  const isObject = (obj) => obj && typeof obj === 'object';
+// Unlike mergeDeep, arrays are merged item by item.
+export function mergeDeepConfig(target: unknown, source: unknown): unknown {
+  // Arrays included: their indexes are the keys
+  const isObject = (obj: unknown): obj is Record<string, unknown> => !!obj && typeof obj === 'object';
 
   if (!isObject(target) || !isObject(source)) {
     return source;
@@ -234,8 +281,7 @@ export function is12Hour(config: ChartCardConfig | undefined, hass: HomeAssistan
   if (config?.hours_12 !== undefined) {
     return config.hours_12;
   } else {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const hassLocale = (hass as any)?.locale;
+    const hassLocale = hass?.locale;
     if (hassLocale?.time_format) {
       if (hassLocale.time_format === 'language') {
         return is12HourFromLocale(hassLocale.language);
@@ -245,7 +291,6 @@ export function is12Hour(config: ChartCardConfig | undefined, hass: HomeAssistan
         return hassLocale.time_format === '12';
       }
     } else {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
       return is12HourFromLocale(getLang(config, hass));
     }
   }
@@ -257,8 +302,7 @@ export function formatApexDate(
   value: Date,
   withDate = true,
 ): string {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const hours12 = is12Hour(config, hass) ? { hour12: true } : { hourCycle: 'h23' };
+  const hours12: Intl.DateTimeFormatOptions = is12Hour(config, hass) ? { hour12: true } : { hourCycle: 'h23' };
   const lang = getLang(config, hass);
   if (withDate) {
     return new Intl.DateTimeFormat(lang, {
@@ -269,16 +313,14 @@ export function formatApexDate(
       minute: 'numeric',
       second: 'numeric',
       ...hours12,
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    } as any).format(value);
+    }).format(value);
   } else {
     return new Intl.DateTimeFormat(lang, {
       hour: 'numeric',
       minute: 'numeric',
       second: 'numeric',
       ...hours12,
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    } as any).format(value);
+    }).format(value);
   }
 }
 
@@ -294,83 +336,104 @@ export function truncateFloat(
   if (lValue === undefined) return null;
   if (typeof lValue === 'string') {
     lValue = parseFloat(lValue);
-    if (Number.isNaN(lValue)) {
-      return lValue;
-    }
   }
+  // Non-numeric states (unavailable, unknown, ...) have no value to show
+  if (typeof lValue === 'number' && !Number.isFinite(lValue)) return null;
   if (lValue !== null && typeof lValue === 'number' && !Number.isInteger(lValue)) {
     lValue = (lValue as number).toFixed(precision === undefined ? DEFAULT_FLOAT_PRECISION : precision);
   }
   return lValue;
 }
 
+/**
+ * custom-card-helpers doesn't know Home Assistant's "1'234'567.89" number format and
+ * falls back to the language's format for it. Home Assistant formats it as Swiss
+ * German (de-CH), so pass that locale instead.
+ */
+function withQuoteDecimal(localeOptions: FrontendLocaleData | undefined): FrontendLocaleData | undefined {
+  if ((localeOptions?.number_format as string | undefined) !== QUOTE_DECIMAL) return localeOptions;
+  return { ...localeOptions, number_format: 'language', language: 'de-CH' } as FrontendLocaleData;
+}
+
 export function myFormatNumber(
   num: string | number | null | undefined,
   localeOptions?: FrontendLocaleData,
-  precision?: number,
+  precision?: number | undefined,
 ): string | null {
-  // Early return for null/undefined
-  if (num === null || num === undefined) {
-    return null;
-  }
-
-  let value: number;
-  // Normalize input to a number
-  if (typeof num === 'string') {
-    value = parseFloat(num);
-    // Return original string if it's not a valid number
-    if (Number.isNaN(value)) {
-      return num;
-    }
-  } else {
-    value = num;
-  }
-
-  // Determine the number of decimal places
-  const effectivePrecision = precision ?? DEFAULT_FLOAT_PRECISION;
-
-  // Convert the number to a string with a fixed number of decimal places.
-  // This preserves trailing zeros (e.g. `1.50` instead of `1.5`).
-  const fixedPrecisionValue = value.toFixed(effectivePrecision);
-
-  // Use the `formatNumber` helper for locale-specific formatting.
-  // This respects the locale's decimal and thousands separators while
-  // preserving the trailing zeros from `toFixed`.
-  return formatNumber(fixedPrecisionValue, localeOptions);
-}
-
-// Shared aggregation helpers so the header (GraphEntry) and the legend
-// (apex-layouts) compute sums/averages identically. Zero values are included;
-// only null/undefined/NaN are skipped.
-export function sumValues(values: (number | null | undefined)[]): number | null {
-  let sum = 0;
-  let hasValidValue = false;
-  for (const value of values) {
-    if (typeof value === 'number' && !Number.isNaN(value)) {
-      sum += value;
-      hasValidValue = true;
+  let lValue: string | number | null | undefined = num;
+  if (lValue === undefined || lValue === null) return null;
+  if (typeof lValue === 'string') {
+    lValue = parseFloat(lValue);
+    if (Number.isNaN(lValue)) {
+      return num as string;
     }
   }
-  return hasValidValue ? sum : null;
+  return formatNumber(lValue, withQuoteDecimal(localeOptions), {
+    minimumFractionDigits: precision === undefined ? 0 : precision,
+    maximumFractionDigits: precision === undefined ? DEFAULT_FLOAT_PRECISION : precision,
+  });
 }
 
-export function averageValues(values: (number | null | undefined)[]): number | null {
-  let sum = 0;
-  let itemCount = 0;
-  for (const value of values) {
-    if (typeof value === 'number' && !Number.isNaN(value)) {
-      sum += value;
-      itemCount += 1;
-    }
-  }
-  return itemCount > 0 ? sum / itemCount : null;
-}
-
-export function computeTimezoneDiffWithLocal(timezone: string | undefined): number {
-  if (!timezone) return 0;
-  return (moment().utcOffset() - moment().tz(timezone).utcOffset()) * 60 * 1000;
+/**
+ * Returns a function moving a timestamp so that the chart, which draws in the browser's
+ * time zone, shows the wall-clock time `timezone` had at that instant. Both zones' offsets
+ * are taken at each timestamp, so points on either side of a DST change (of either zone)
+ * are placed right. Returns undefined when there is nothing to convert.
+ */
+export function serverTimeToChartTime(timezone: string | undefined): ((ts: number) => number) | undefined {
+  const zone = timezone ? moment.tz.zone(timezone) : null;
+  if (!zone) return undefined;
+  // zone.utcOffset() and Date.getTimezoneOffset() are both in minutes west of UTC.
+  return (ts: number): number => {
+    // The server's wall-clock time, written as if it were UTC.
+    const serverWall = ts - zone.utcOffset(ts) * 60000;
+    // The instant showing that wall-clock time locally: try the local offset at ts, then
+    // correct it once in case a local DST change lies in between.
+    const guess = serverWall + new Date(ts).getTimezoneOffset() * 60000;
+    return serverWall + new Date(guess).getTimezoneOffset() * 60000;
+  };
 }
 
 export function isUsingServerTimezone(/*config: ChartCardConfig, */ hass: HomeAssistant | undefined): boolean {
-  return hass?.locale.time_zone === TimeZone.server;
+  return hass?.locale?.time_zone === 'server';
+}
+
+// `in_legend: before_now|after_now|sum|average` is how this fork first wrote `legend_value`: the series is in the
+// legend, with that value unless `legend_value: false` hides it
+function legendShow(userShow: ChartCardSeriesShowConfigExt): Pick<ChartCardSeriesShowConfig, 'in_legend' | 'legend_value'> {
+  const inLegend = userShow.in_legend === undefined ? DEFAULT_SHOW_IN_LEGEND : userShow.in_legend;
+  const legendValue = userShow.legend_value === undefined ? DEFAULT_SHOW_LEGEND_VALUE : userShow.legend_value;
+  if (typeof inLegend !== 'string') return { in_legend: inLegend, legend_value: legendValue };
+  return { in_legend: true, legend_value: legendValue === false ? false : legendValue === true ? inLegend : legendValue };
+}
+
+// The sum and the average of the numbers among `values`, null when there is none. Zeros count.
+export function sumValues(values: (number | null | undefined)[]): number | null {
+  const numbers = values.filter((value): value is number => typeof value === 'number' && !Number.isNaN(value));
+  return numbers.length > 0 ? numbers.reduce((sum, value) => sum + value, 0) : null;
+}
+
+export function averageValues(values: (number | null | undefined)[]): number | null {
+  const sum = sumValues(values);
+  return sum === null ? null : sum / values.filter((value) => typeof value === 'number' && !Number.isNaN(value)).length;
+}
+
+// A series' `show:` options, with the default applied to every option the user left out.
+// Series with and without a `show:` block go through the same code, so they get the same defaults.
+export function seriesShowWithDefaults(show: ChartCardSeriesShowConfigExt | undefined): ChartCardSeriesShowConfig {
+  const userShow = show || {};
+  const orDefault = <T, D>(value: T | undefined, def: D): T | D => (value === undefined ? def : value);
+  const inChart = orDefault(userShow.in_chart, DEFAULT_SHOW_IN_CHART);
+  return {
+    ...userShow,
+    ...legendShow(userShow),
+    in_chart: inChart,
+    // A series only shown in the brush isn't shown in the header unless asked for
+    in_header: orDefault(userShow.in_header, !inChart && userShow.in_brush ? false : DEFAULT_SHOW_IN_HEADER),
+    unit: orDefault(userShow.unit, DEFAULT_SHOW_UNIT),
+    name_in_header: orDefault(userShow.name_in_header, DEFAULT_SHOW_NAME_IN_HEADER),
+    null_in_header: orDefault(userShow.null_in_header, DEFAULT_SHOW_NULL_IN_HEADER),
+    zero_in_header: orDefault(userShow.zero_in_header, DEFAULT_SHOW_ZERO_IN_HEADER),
+    offset_in_name: orDefault(userShow.offset_in_name, DEFAULT_SHOW_OFFSET_IN_NAME),
+  };
 }

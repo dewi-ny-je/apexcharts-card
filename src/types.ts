@@ -1,10 +1,14 @@
 import { ApexOptions } from 'apexcharts';
+import type { ColorThreshold } from './color-threshold';
+import type { StateSource } from './series-state';
 import {
+  ChartCardBrushExtConfig,
   ChartCardExternalConfig,
   ChartCardSeriesExternalConfig,
   ChartCardSeriesShowConfigExt,
   ChartCardYAxisExternal,
   GroupByFill,
+  GroupByAlign,
   GroupByFunc,
 } from './types-config';
 
@@ -14,26 +18,36 @@ export interface ChartCardConfig extends ChartCardExternalConfig {
   series_in_brush: ChartCardSeriesConfig[];
   graph_span: string;
   cache: boolean;
-  useCompress: boolean;
   apex_config?: ApexOptions;
+  brush?: ChartCardBrushExtConfig & { apex_config?: ApexOptions };
   yaxis?: ChartCardYAxis[];
 }
 
 export interface ChartCardSeriesConfig extends ChartCardSeriesExternalConfig {
+  // Set by the card: the low edge's entity for a rangeArea series configured without one (see band_only)
+  entity: string;
+  // A rangeArea series without an entity: it has no value of its own, only its band
+  band_only?: boolean;
   index: number;
   group_by: {
     duration: string;
     func: GroupByFunc;
     fill: GroupByFill;
     start_with_last?: boolean;
+    align?: GroupByAlign;
   };
   show: ChartCardSeriesShowConfig;
   ignore_history: boolean;
+  // chart_type: timeline: the series keeps its raw states as text (see states in GraphEntry)
+  timeline?: boolean;
+  // color_threshold with the values of the last draw, sorted (see resolveThresholds)
+  thresholds?: ColorThreshold[];
 }
 
 export interface ChartCardSeriesShowConfig extends ChartCardSeriesShowConfigExt {
-  legend_value: boolean;
-  in_header: boolean | 'raw' | 'before_now' | 'after_now' | 'sum' | 'average';
+  in_legend: boolean;
+  legend_value: StateSource;
+  in_header: StateSource;
   unit: boolean | 'before_value';
   name_in_header: boolean;
   null_in_header: boolean;
@@ -52,6 +66,12 @@ export interface EntityEntryCache {
 export type EntityCachePoints = Array<HistoryPoint>;
 
 export type HistoryPoint = [number, number | null];
+
+/** A point of a rangeArea series: its timestamp and the low and high edges of the band, both null in a gap */
+export type RangePoint = [number, [number | null, number | null]];
+
+/** A point of a candlestick series: its timestamp and its open, high, low and close, all null in a gap */
+export type CandlePoint = [number, [number | null, number | null, number | null, number | null]];
 
 export interface Statistics {
   [statisticId: string]: StatisticValue[];
@@ -76,8 +96,7 @@ export interface HassHistoryEntry {
   last_updated: string;
   state: string;
   last_changed: string;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  attributes?: any;
+  attributes?: Record<string, unknown>;
 }
 
 export interface HistoryBucket {
@@ -89,14 +108,22 @@ export type HistoryBuckets = Array<HistoryBucket>;
 
 export interface ChartCardYAxis extends ChartCardYAxisExternal {
   series_id?: number[];
-  /**
-   * Indices, in the generated ApexCharts `yaxis` array, of the axes this y-axis is
-   * rendered as: a single one when ApexCharts scales it itself, one per series of the
-   * y-axis when the card has to keep several hidden axes in sync.
-   */
-  apex_yaxis_ids?: number[];
   min_type?: minmax_type;
   max_type?: minmax_type;
+  // The `min` and `max`, as `parseYAxisBound` read them
+  min_bound?: YAxisBound;
+  max_bound?: YAxisBound;
+}
+
+// A y-axis `min` or `max`. See `parseYAxisBound`.
+export interface YAxisBound {
+  type: minmax_type;
+  // The number of a fixed, soft or relative bound
+  value?: number;
+  // Reads that number from an entity instead: `undefined` while its state isn't a number
+  read?: () => number | undefined;
+  // The function of an `EVAL:function`
+  function?: (value: number) => unknown;
 }
 
 export enum minmax_type {
@@ -104,6 +131,8 @@ export enum minmax_type {
   FIXED,
   SOFT,
   ABSOLUTE,
+  FUNCTION,
+  ENTITY,
 }
 
 export interface ActionHandlerOptions {

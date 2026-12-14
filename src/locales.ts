@@ -1,3 +1,4 @@
+import { ApexLocale } from 'apexcharts';
 import * as ar from 'apexcharts/dist/locales/ar.json';
 import * as az from 'apexcharts/dist/locales/az.json';
 import * as be_cyrl from 'apexcharts/dist/locales/be-cyrl.json';
@@ -32,8 +33,8 @@ import * as ms from 'apexcharts/dist/locales/ms.json';
 import * as nb from 'apexcharts/dist/locales/nb.json';
 import * as nl from 'apexcharts/dist/locales/nl.json';
 import * as pl from 'apexcharts/dist/locales/pl.json';
-import * as pt_br from 'apexcharts/dist/locales/pt-br.json';
 import * as pt from 'apexcharts/dist/locales/pt.json';
+import * as pt_br from 'apexcharts/dist/locales/pt-br.json';
 import * as ro from 'apexcharts/dist/locales/ro.json';
 import * as ru from 'apexcharts/dist/locales/ru.json';
 import * as sk from 'apexcharts/dist/locales/sk.json';
@@ -49,7 +50,19 @@ import * as vi from 'apexcharts/dist/locales/vi.json';
 import * as zh_cn from 'apexcharts/dist/locales/zh-cn.json';
 import * as zh_tw from 'apexcharts/dist/locales/zh-tw.json';
 
-export function getLocales(): Record<string, unknown> {
+// Locale codes renamed by apexcharts, kept for backward compatibility with existing `locale:` configs
+const LOCALE_ALIASES: Record<string, string> = {
+  rs: 'sr',
+  se: 'sv',
+  ua: 'uk',
+  // Home Assistant language codes with no apexcharts locale of the same name
+  'zh-hans': 'zh-cn',
+  'zh-hant': 'zh-tw',
+  'zh-hk': 'zh-tw',
+  nn: 'nb',
+};
+
+export function getLocales(): Record<string, ApexLocale> {
   return {
     ar: ar,
     az: az,
@@ -85,8 +98,8 @@ export function getLocales(): Record<string, unknown> {
     nb: nb,
     nl: nl,
     pl: pl,
-    'pt-br': pt_br,
     pt: pt,
+    'pt-br': pt_br,
     ro: ro,
     ru: ru,
     sk: sk,
@@ -101,17 +114,22 @@ export function getLocales(): Record<string, unknown> {
     vi: vi,
     'zh-cn': zh_cn,
     'zh-tw': zh_tw,
-    // Backward-compatible aliases for locale codes used before ApexCharts
-    // renamed them to their standard ISO equivalents. The cloned object must
-    // keep the old `name`, because getLayoutConfig() passes the requested code
-    // through as `chart.defaultLocale`, and ApexCharts matches it against the
-    // locale object's `name` (throwing "Wrong locale name provided" on a miss).
-    rs: { ...sr, name: 'rs' },
-    se: { ...sv, name: 'se' },
-    ua: { ...uk, name: 'ua' },
   };
 }
 
-export function getDefaultLocale(): unknown {
+function findLocaleName(lang: string): string | undefined {
+  const name = LOCALE_ALIASES[lang] || lang;
+  return getLocales()[name] ? name : undefined;
+}
+
+// Home Assistant languages carry a region or script (`pt-BR`, `de-CH`, `zh-Hans`): match them case-insensitively,
+// then fall back to the language alone
+export function resolveLocaleName(lang: string | undefined): string | undefined {
+  if (!lang) return undefined;
+  const lower = lang.toLowerCase();
+  return findLocaleName(lower) || findLocaleName(lower.split('-')[0]);
+}
+
+export function getDefaultLocale(): ApexLocale {
   return en;
 }

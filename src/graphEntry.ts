@@ -1,4 +1,5 @@
-import { HomeAssistant } from './types-ha';
+import { timeWeightedAverage } from './time-weighted';
+import { HomeAssistant } from 'custom-card-helpers';
 import {
   ChartCardSeriesConfig,
   EntityCachePoints,
@@ -7,51 +8,104 @@ import {
   HassHistoryEntry,
   HistoryBuckets,
   HistoryPoint,
+  RangePoint,
+  CandlePoint,
   Statistics,
   StatisticValue,
 } from './types';
-import { averageValues, compress, decompress, log, sumValues } from './utils';
+import { averageValues, isUsingServerTimezone, log, sumValues } from './utils';
+import { addDuration, bucketStarts, Duration, historyStart, parseDuration } from './duration';
+import { statisticsPeriodDuration } from './column-buckets';
 import localForage from 'localforage';
-import { HassEntity } from 'home-assistant-js-websocket';
+import { HassEntityState } from 'home-assistant-js-websocket';
 import { DateRange } from 'moment-range';
 import { DEFAULT_STATISTICS_PERIOD, DEFAULT_STATISTICS_TYPE, moment } from './const';
-import parse from 'parse-duration';
 import SparkMD5 from 'spark-md5';
 import { ChartCardSpanExtConfig, StatisticsPeriod } from './types-config';
 import * as pjson from '../package.json';
+import { resumeStateCache, StatePoint, timelineState } from './timeline';
+import { edgeConfig, mergeEdges, rangePoints, splitGeneratedRange } from './range-area';
+import { candlePoints, splitGeneratedCandles } from './candlestick';
+
+// The cached states of a timeline series
+interface StateEntryCache {
+  span: number;
+  card_version: string;
+  last_fetched: Date;
+  data: StatePoint[];
+}
+
+// A series' `transform` code: the state, hass and the history entry give the value
+type Transform = (x: unknown, hass: HomeAssistant | undefined, entity: HassHistoryEntry | StatisticValue | HassEntityState) => number | null;
+
+// Where a statistic is drawn with `align: middle` (the default): the middle of its period, in ms
+const STATISTICS_MIDDLE: Partial<Record<StatisticsPeriod, number>> = {
+  '5minute': 150000, // 2min30s
+  hour: 1800000, // 30min
+  day: 43200000, // 12h
+  week: 259200000, // 3.5d
+};
+const STATISTICS_MIDDLE_MONTH = 1296000000; // 15d
+
+// Lowest and highest points of a history between start and end
+function minMaxOf(
+  history: EntityCachePoints,
+  start: number,
+  end: number,
+): { min: HistoryPoint; max: HistoryPoint } | undefined {
+  if (history.length === 0) return undefined;
+  if (history.length === 1) return { min: [start, history[0][1]], max: [end, history[0][1]] };
+  return history.reduce(
+    (acc: { min: HistoryPoint; max: HistoryPoint }, point) => {
+      if (point[1] === null) return acc;
+      if (point[0] > end || point[0] < start) return acc;
+      if (acc.max[1] === null || acc.max[1] < point[1]) acc.max = [...point];
+      if (acc.min[1] === null || (point[1] !== null && acc.min[1] > point[1])) acc.min = [...point];
+      return acc;
+    },
+    { min: [0, null], max: [0, null] },
+  );
+}
 
 export default class GraphEntry {
   private _computedHistory?: EntityCachePoints;
+
+  // rangeArea series: the low (statistics' min) and high (max) edges of the band, with the timestamps of the history
+  private _computedLow?: EntityCachePoints;
+
+  private _computedHigh?: EntityCachePoints;
+
+  // candlestick series: the open of each candle (its high and low are the two above, its close the history)
+  private _computedOpen?: EntityCachePoints;
+
+  // rangeArea series with a `range`: the hidden series that fetch the low and high edges
+  private _edges?: [GraphEntry, GraphEntry];
+
+  private _states?: StatePoint[];
 
   private _hass?: HomeAssistant;
 
   private _entityID: string;
 
-  private _entityState?: HassEntity;
+  private _entityState?: HassEntityState;
 
-  private _updating = false;
+  // The update of the data that runs, or the last one
+  private _queue: Promise<unknown> = Promise.resolve();
 
   private _cache: boolean;
 
-  // private _hoursToShow: number;
-
   private _graphSpan: number;
-
-  private _useCompress = false;
-
-  private _index: number;
 
   private _config: ChartCardSeriesConfig;
 
-  private _func: (item: EntityCachePoints) => number;
+  private _func: (items: EntityCachePoints, end: number) => number | null;
 
-  private _realStart: Date;
-
-  private _realEnd: Date;
-
-  private _groupByDurationMs: number;
+  private _groupByDuration: Duration;
 
   private _md5Config: string;
+
+  // The series' `transform`, compiled once: it runs for every point of the history
+  private _transform?: Transform;
 
   constructor(
     index: number,
@@ -70,84 +124,94 @@ export default class GraphEntry {
       median: this._median,
       delta: this._delta,
       diff: this._diff,
+      increase: this._increase,
+      time_avg: timeWeightedAverage,
     };
-    this._index = index;
     this._cache = config.statistics ? false : cache;
     this._entityID = config.entity;
     this._graphSpan = graphSpan;
     this._config = config;
     this._func = aggregateFuncMap[config.group_by.func];
-    this._realEnd = new Date();
-    this._realStart = new Date();
-    // Valid because tested during init;
-    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-    this._groupByDurationMs = parse(this._config.group_by.duration)!;
+    this._groupByDuration = parseDuration(config.group_by.duration, `series[${index}].group_by.duration`);
     this._md5Config = SparkMD5.hash(`${this._graphSpan}${JSON.stringify(this._config)}${JSON.stringify(span)}`);
+    if (config.type === 'rangeArea' && config.range) {
+      this._edges = [
+        new GraphEntry(index, graphSpan, cache, edgeConfig(config, 'low'), span),
+        new GraphEntry(index, graphSpan, cache, edgeConfig(config, 'high'), span),
+      ];
+    }
   }
 
   set hass(hass: HomeAssistant) {
     this._hass = hass;
     this._entityState = this._hass.states[this._entityID];
+    this._edges?.forEach((edge) => (edge.hass = hass));
+  }
+
+  // The time zone calendar group_by durations (days, months...) follow: the one the chart is shown in.
+  private get _timezone(): string | undefined {
+    return isUsingServerTimezone(this._hass) ? this._hass?.config.time_zone : undefined;
   }
 
   get history(): EntityCachePoints {
     return this._computedHistory || [];
   }
 
-  get index(): number {
-    return this._index;
+  // The raw states of a timeline series, as text (null for a gap)
+  get states(): StatePoint[] {
+    return this._states || [];
   }
 
-  get start(): Date {
-    return this._realStart;
-  }
-
-  get end(): Date {
-    return this._realEnd;
+  get lastStateText(): string | null {
+    const states = this.states;
+    return states.length > 0 ? states[states.length - 1][1] : null;
   }
 
   set cache(cache: boolean) {
     this._cache = this._config.statistics ? false : cache;
+    this._edges?.forEach((edge) => (edge.cache = cache));
+  }
+
+  /** The band of a rangeArea series, empty for other series */
+  get range(): RangePoint[] {
+    return this._computedLow && this._computedHigh ? rangePoints(this._computedLow, this._computedHigh) : [];
+  }
+
+  /** The candles of a candlestick series, empty for other series */
+  get candles(): CandlePoint[] {
+    return this._computedOpen && this._computedHigh && this._computedLow
+      ? candlePoints(this._computedOpen, this._computedHigh, this._computedLow, this.history)
+      : [];
   }
 
   get lastState(): number | null {
     return this.history.length > 0 ? this.history[this.history.length - 1][1] : null;
   }
 
+  /** The sum of the series' values up to `until` (all of them without it), null without any */
+  public sumValue(until?: number): number | null {
+    return sumValues(this._valuesUntil(until));
+  }
+
+  /** The average of the series' values up to `until` (all of them without it), null without any */
+  public averageValue(until?: number): number | null {
+    return averageValues(this._valuesUntil(until));
+  }
+
+  private _valuesUntil(until?: number): (number | null)[] {
+    return this.history.filter((point) => until === undefined || point[0] <= until).map((point) => point[1]);
+  }
+
   public nowValue(now: number, before: boolean): number | null {
     if (this.history.length === 0) return null;
     const index = this.history.findIndex((point, index, arr) => {
       if (!before && point[0] > now) return true;
-      if (before && point[0] < now && arr[index + 1] && arr[index + 1][0] > now) return true;
+      // The point in effect at now: the last one, when the data stops before now
+      if (before && point[0] <= now && (!arr[index + 1] || arr[index + 1][0] > now)) return true;
       return false;
     });
     if (index === -1) return null;
     return this.history[index][1];
-  }
-
-  // When `until` is provided (a timestamp in the same space as nowValue's
-  // argument), only points at or before that time are aggregated. This keeps
-  // sum/average from including future points of data_generator series.
-  public sumValue(until?: number): number | null {
-    if (!this.history || this.history.length === 0) return null;
-    const points = until === undefined ? this.history : this.history.filter((point) => point[0] <= until);
-    return sumValues(points.map((point) => point[1]));
-  }
-
-  public averageValue(until?: number): number | null {
-    if (!this.history || this.history.length === 0) return null;
-    const points = until === undefined ? this.history : this.history.filter((point) => point[0] <= until);
-    return averageValues(points.map((point) => point[1]));
-  }
-
-  get min(): number | undefined {
-    if (!this._computedHistory || this._computedHistory.length === 0) return undefined;
-    return Math.min(...this._computedHistory.flatMap((item) => (item[1] === null ? [] : [item[1]])));
-  }
-
-  get max(): number | undefined {
-    if (!this._computedHistory || this._computedHistory.length === 0) return undefined;
-    return Math.max(...this._computedHistory.flatMap((item) => (item[1] === null ? [] : [item[1]])));
   }
 
   public minMaxWithTimestamp(
@@ -155,19 +219,17 @@ export default class GraphEntry {
     end: number,
     offset: number,
   ): { min: HistoryPoint; max: HistoryPoint } | undefined {
-    if (!this._computedHistory || this._computedHistory.length === 0) return undefined;
-    if (this._computedHistory.length === 1)
-      return { min: [start, this._computedHistory[0][1]], max: [end, this._computedHistory[0][1]] };
-    const minMax = this._computedHistory.reduce(
-      (acc: { min: HistoryPoint; max: HistoryPoint }, point) => {
-        if (point[1] === null) return acc;
-        if (point[0] > end || point[0] < start) return acc;
-        if (acc.max[1] === null || acc.max[1] < point[1]) acc.max = [...point];
-        if (acc.min[1] === null || (point[1] !== null && acc.min[1] > point[1])) acc.min = [...point];
-        return acc;
-      },
-      { min: [0, null], max: [0, null] },
-    );
+    if (!this._computedHistory) return undefined;
+    let minMax: { min: HistoryPoint; max: HistoryPoint } | undefined;
+    if (this._computedLow && this._computedHigh) {
+      // A band goes from its low to its high edge
+      const low = minMaxOf(this._computedLow, start, end);
+      const high = minMaxOf(this._computedHigh, start, end);
+      minMax = low && high ? { min: low.min, max: high.max } : undefined;
+    } else {
+      minMax = minMaxOf(this._computedHistory, start, end);
+    }
+    if (!minMax) return undefined;
     if (offset) {
       if (minMax.min[0]) minMax.min[0] -= offset;
       if (minMax.max[0]) minMax.max[0] -= offset;
@@ -187,61 +249,95 @@ export default class GraphEntry {
     return this.minMaxWithTimestamp(lastTimestampBeforeStart, end, 0);
   }
 
-  private async _getCache(key: string, compressed: boolean): Promise<EntityEntryCache | undefined> {
-    const data: EntityEntryCache | undefined | null = await localForage.getItem(
-      `${key}_${this._md5Config}${compressed ? '' : '-raw'}`,
-    );
-    return data ? (compressed ? decompress(data) : data) : undefined;
+  private async _getCache<T = EntityEntryCache>(key: string): Promise<T | undefined> {
+    const data: T | undefined | null = await localForage.getItem(`${key}_${this._md5Config}-raw`);
+    return data ?? undefined;
   }
 
-  private async _setCache(
-    key: string,
-    data: EntityEntryCache,
-    compressed: boolean,
-  ): Promise<string | EntityEntryCache> {
-    return compressed
-      ? localForage.setItem(`${key}_${this._md5Config}`, compress(data))
-      : localForage.setItem(`${key}_${this._md5Config}-raw`, data);
+  // A cache that can't be written is emptied, and the series carries on without it
+  private async _setCache<T = EntityEntryCache>(key: string, data: T): Promise<void> {
+    await localForage.setItem(`${key}_${this._md5Config}-raw`, data).catch((err) => {
+      log(err);
+      localForage.clear();
+    });
+  }
+
+  // The state, or the attribute when the series has one, of a history entry or of the entity
+  private _rawState(item: HassHistoryEntry | HassEntityState): unknown {
+    return this._config.attribute ? item.attributes?.[this._config.attribute] : item.state;
+  }
+
+  // When a history entry's state (or attribute) changed
+  private _changeTime(item: HassHistoryEntry): number {
+    return new Date(this._config.attribute ? item.last_updated : item.last_changed).getTime();
   }
 
   public async _updateHistory(start: Date, end: Date): Promise<boolean> {
+    if (!this._entityState) return false;
+    // An update asked for while another one runs (the card rebuilt while loading) waits for it, then loads its own
+    // data: two at once would mix their results, and one turned away would leave its chart without data.
+    // A failed update (network drop, HA restart...) doesn't stop the next ones.
+    const update = this._queue
+      .catch(() => undefined)
+      .then(() => {
+        if (this._config.timeline) return this._fetchStates(start, end);
+        return this._edges ? this._fetchBand(this._edges, start, end) : this._fetchAndComputeHistory(start, end);
+      });
+    this._queue = update;
+    return update;
+  }
+
+  // A rangeArea series with a `range`: its value (unless band_only) and the band between the histories of its edges
+  private async _fetchBand(edges: [GraphEntry, GraphEntry], start: Date, end: Date): Promise<boolean> {
+    const [hasValue] = await Promise.all([
+      this._config.band_only ? false : this._fetchAndComputeHistory(start, end),
+      ...edges.map((edge) => edge._updateHistory(start, end)),
+    ]);
+    const band = mergeEdges(edges[0].history, edges[1].history);
+    this._computedLow = band.low;
+    this._computedHigh = band.high;
+    // No value of its own: null points on the band's timestamps, so that the band sizes the chart like a history
+    if (this._config.band_only) this._computedHistory = band.low.map(([x]): HistoryPoint => [x, null]);
+    return hasValue || band.low.length > 0;
+  }
+
+  private async _fetchAndComputeHistory(start: Date, end: Date): Promise<boolean> {
+    // Already checked in _updateHistory(), but TS doesn't carry the narrowing
+    // across methods, so _entityState needs to be checked again here.
+    if (!this._entityState) return false;
     let startHistory = new Date(start);
     if (this._config.group_by.func !== 'raw') {
-      const range = end.getTime() - start.getTime();
-      const nbBuckets = Math.floor(range / this._groupByDurationMs) + (range % this._groupByDurationMs > 0 ? 1 : 0);
-      startHistory = new Date(end.getTime() - (nbBuckets + 1) * this._groupByDurationMs);
+      startHistory = new Date(historyStart(start.getTime(), end.getTime(), this._groupByDuration, this._timezone));
     }
-    if (!this._entityState || this._updating) return false;
-    this._updating = true;
 
     if (this._config.ignore_history) {
-      let currentState: null | number | string = null;
-      if (this._config.attribute) {
-        currentState = this._entityState.attributes?.[this._config.attribute];
-      } else {
-        currentState = this._entityState.state;
-      }
+      let currentState = this._rawState(this._entityState);
       if (this._config.transform) {
         currentState = this._applyTransform(currentState, this._entityState);
       }
-      let stateParsed: number | null = parseFloat(currentState as string);
-      stateParsed = !Number.isNaN(stateParsed) ? stateParsed : null;
-      this._computedHistory = [[new Date(this._entityState.last_updated).getTime(), stateParsed]];
-      this._updating = false;
+      this._computedHistory = [[new Date(this._entityState.last_updated).getTime(), parseState(currentState)]];
       return true;
     }
 
     let history: EntityEntryCache | undefined = undefined;
+    let lowData: EntityCachePoints | undefined;
+    let highData: EntityCachePoints | undefined;
+    let openData: EntityCachePoints | undefined;
+    const candle = this._config.type === 'candlestick';
 
     if (this._config.data_generator) {
       history = await this._generateData(start, end);
+      if (this._config.type === 'rangeArea') {
+        const band = splitGeneratedRange(history.data);
+        [history.data, lowData, highData] = [band.history, band.low, band.high];
+      } else if (candle) {
+        const candles = splitGeneratedCandles(history.data);
+        [history.data, openData, highData, lowData] = [candles.history, candles.open, candles.high, candles.low];
+      }
     } else {
-      this._realStart = new Date(start);
-      this._realEnd = new Date(end);
-
       let skipInitialState = false;
 
-      history = this._cache ? await this._getCache(this._entityID, this._useCompress) : undefined;
+      history = this._cache ? await this._getCache(this._entityID) : undefined;
 
       if (history && history.span === this._graphSpan) {
         const currDataIndex = history.data.findIndex(
@@ -261,60 +357,77 @@ export default class GraphEntry {
       } else {
         history = undefined;
       }
-      const usableCache = !!(
-        history &&
-        history.data &&
-        history.data.length !== 0 &&
-        history.data[history.data.length - 1]
-      );
+      const lastCachedPoint = history?.data?.[history.data.length - 1];
 
       // if data in cache, get data from last data's time + 1ms
-      const fetchStart = usableCache
-        ? // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-          new Date(history!.data[history!.data.length - 1][0] + 1)
+      const fetchStart = lastCachedPoint
+        ? new Date(lastCachedPoint[0] + 1)
         : new Date(startHistory.getTime() + (this._config.group_by.func !== 'raw' ? 0 : -1));
       const fetchEnd = end;
 
       let newStateHistory: EntityCachePoints = [];
       let updateGraphHistory = false;
+      // rangeArea and candlestick from statistics: their min and max. Statistics are never cached, so they are always fetched whole.
+      const minMax = this._config.type === 'rangeArea' || (candle && !!this._config.statistics);
+      lowData = minMax ? [] : undefined;
+      highData = minMax ? [] : undefined;
+      let lastLow: number | null = null;
+      let lastHigh: number | null = null;
+      let lastNonNull: number | null = lastCachedPoint?.[1] ?? null;
 
       if (this._config.statistics) {
         const newHistory = await this._fetchStatistics(fetchStart, fetchEnd, this._config.statistics.period);
         if (newHistory && newHistory.length > 0) {
           updateGraphHistory = true;
-          let lastNonNull: number | null = null;
-          if (history && history.data && history.data.length > 0) {
-            lastNonNull = history.data[history.data.length - 1][1];
-          }
-          newStateHistory = newHistory.map((item) => {
+          const { period, align } = this._config.statistics;
+          // HA writes no row for a period without a valid state: an empty row for each marks the gap, as unavailable
+          // does in the history. Periods follow HA's calendar (months, DST), in its time zone.
+          const step = statisticsPeriodDuration(period);
+          const rows = newHistory.flatMap((item, i) => {
+            if (i === 0) return [item];
+            const empties: StatisticValue[] = [];
+            const itemStart = new Date(item.start).getTime();
+            let start = new Date(newHistory[i - 1].end).getTime();
+            while (start < itemStart) {
+              const end = Math.min(addDuration(start, step, this._hass?.config.time_zone), itemStart);
+              empties.push({
+                ...item,
+                start: new Date(start).toISOString(),
+                end: new Date(end).toISOString(),
+                mean: null,
+                min: null,
+                max: null,
+                sum: null,
+                state: null,
+                change: null,
+              });
+              start = end;
+            }
+            return [...empties, item];
+          });
+          newStateHistory = rows.map((item) => {
             let stateParsed: number | null = null;
             [lastNonNull, stateParsed] = this._transformAndFill(
               item[this._config.statistics?.type || DEFAULT_STATISTICS_TYPE],
               item,
               lastNonNull,
             );
-
-            let displayDate: Date | null = null;
-            const startDate = new Date(item.start);
-            if (!this._config.statistics?.align || this._config.statistics?.align === 'middle') {
-              if (this._config.statistics?.period === '5minute') {
-                displayDate = new Date(startDate.getTime() + 150000); // 2min30s
-              } else if (!this._config.statistics?.period || this._config.statistics.period === 'hour') {
-                displayDate = new Date(startDate.getTime() + 1800000); // 30min
-              } else if (this._config.statistics.period === 'day') {
-                displayDate = new Date(startDate.getTime() + 43200000); // 12h
-              } else if (this._config.statistics.period === 'week') {
-                displayDate = new Date(startDate.getTime() + 259200000); // 3.5d
-              } else {
-                displayDate = new Date(startDate.getTime() + 1296000000); // 15d
-              }
-            } else if (this._config.statistics.align === 'start') {
-              displayDate = new Date(item.start);
+            let displayDate: number;
+            if (!align || align === 'middle') {
+              const middle = STATISTICS_MIDDLE[period || 'hour'] ?? STATISTICS_MIDDLE_MONTH;
+              displayDate = new Date(item.start).getTime() + middle;
             } else {
-              displayDate = new Date(item.end);
+              displayDate = new Date(align === 'start' ? item.start : item.end).getTime();
             }
-
-            return [displayDate.getTime(), !Number.isNaN(stateParsed) ? stateParsed : null];
+            if (lowData && highData) {
+              let low: number | null = null;
+              let high: number | null = null;
+              [lastLow, low] = this._transformAndFill(item.min, item, lastLow);
+              [lastHigh, high] = this._transformAndFill(item.max, item, lastHigh);
+              lowData.push([displayDate, low]);
+              highData.push([displayDate, high]);
+            }
+            return [displayDate, !Number.isNaN(stateParsed) ? stateParsed : null];
           });
         }
       } else {
@@ -332,27 +445,10 @@ export default class GraphEntry {
           if ((this._config.attribute || this._config.transform) && skipInitialState) {
             newHistory[0].shift();
           }
-          let lastNonNull: number | null = null;
-          if (history && history.data && history.data.length > 0) {
-            lastNonNull = history.data[history.data.length - 1][1];
-          }
           newStateHistory = newHistory[0].map((item) => {
-            let currentState: unknown = null;
-            if (this._config.attribute) {
-              if (item.attributes && item.attributes[this._config.attribute] !== undefined) {
-                currentState = item.attributes[this._config.attribute];
-              }
-            } else {
-              currentState = item.state;
-            }
             let stateParsed: number | null = null;
-            [lastNonNull, stateParsed] = this._transformAndFill(currentState, item, lastNonNull);
-
-            if (this._config.attribute) {
-              return [new Date(item.last_updated).getTime(), !Number.isNaN(stateParsed) ? stateParsed : null];
-            } else {
-              return [new Date(item.last_changed).getTime(), !Number.isNaN(stateParsed) ? stateParsed : null];
-            }
+            [lastNonNull, stateParsed] = this._transformAndFill(this._rawState(item) ?? null, item, lastNonNull);
+            return [this._changeTime(item), !Number.isNaN(stateParsed) ? stateParsed : null];
           });
         }
       }
@@ -362,9 +458,7 @@ export default class GraphEntry {
           history.span = this._graphSpan;
           history.last_fetched = new Date();
           history.card_version = pjson.version;
-          if (history.data.length !== 0) {
-            history.data.push(...newStateHistory);
-          }
+          history.data.push(...newStateHistory);
         } else {
           history = {
             span: this._graphSpan,
@@ -374,33 +468,91 @@ export default class GraphEntry {
           };
         }
 
-        if (this._cache) {
-          await this._setCache(this._entityID, history, this._useCompress).catch((err) => {
-            log(err);
-            localForage.clear();
-          });
-        }
+        if (this._cache) await this._setCache(this._entityID, history);
       }
     }
 
+    this._computedLow = undefined;
+    this._computedHigh = undefined;
+    this._computedOpen = undefined;
     if (!history || history.data.length === 0) {
-      this._updating = false;
       this._computedHistory = undefined;
       return false;
     }
+    if (candle) {
+      // A candle opens and closes on the value of the series; from a history, its high and low are its states too
+      openData ??= history.data;
+      lowData ??= history.data;
+      highData ??= history.data;
+    }
     if (this._config.group_by.func !== 'raw') {
-      const res: EntityCachePoints = this._dataBucketer(history, moment.range(startHistory, end)).map((bucket) => {
-        return [bucket.timestamp, this._func(bucket.data)];
-      });
-      if ([undefined, 'line', 'area'].includes(this._config.type)) {
-        while (res.length > 0 && res[0][1] === null) res.shift();
+      const range = moment.range(startHistory, end);
+      const cache = history;
+      // A bucket ends where the next starts, the last one at the end of the graph, and none after now
+      const limit = this._config.data_generator ? Infinity : Date.now();
+      const bucketed = (data: EntityCachePoints, func: (items: EntityCachePoints, end: number) => number | null) =>
+        this._dataBucketer({ ...cache, data }, range).map(
+          (bucket, i, all): HistoryPoint => [
+            bucket.timestamp,
+            func(bucket.data, Math.min(all[i + 1]?.timestamp ?? end.getTime(), limit)),
+          ],
+        );
+      const res = bucketed(history.data, (items, bucketEnd) => this._func(items, bucketEnd));
+      // A bucket of a band spans from its lowest low to its highest high
+      let low = lowData && bucketed(lowData, (items) => this._minimum(items));
+      let high = highData && bucketed(highData, (items) => this._maximum(items));
+      let open = openData && bucketed(openData, (items) => this._first(items));
+      if ([undefined, 'line', 'area', 'rangeArea', 'candlestick'].includes(this._config.type)) {
+        let skip = 0;
+        while (skip < res.length && res[skip][1] === null) skip++;
+        res.splice(0, skip);
+        low = low?.slice(skip);
+        high = high?.slice(skip);
+        open = open?.slice(skip);
       }
       this._computedHistory = res;
+      this._computedLow = low;
+      this._computedHigh = high;
+      this._computedOpen = open;
     } else {
       this._computedHistory = history.data;
+      this._computedLow = lowData;
+      this._computedHigh = highData;
+      this._computedOpen = openData;
     }
-    this._updating = false;
     return true;
+  }
+
+  // Timeline series: the raw states as text, cached like the numeric history.
+  private async _fetchStates(start: Date, end: Date): Promise<boolean> {
+    const cached = this._cache ? await this._getCache<StateEntryCache>(this._entityID) : undefined;
+    const resumed = resumeStateCache(cached?.span === this._graphSpan ? cached.data : undefined, start.getTime());
+    const readsMore = !!(this._config.attribute || this._config.transform);
+    const fetched = await this._fetchRecent(
+      new Date(resumed.fetchStart),
+      end,
+      readsMore ? false : resumed.skipInitialState,
+    );
+    const entries = fetched?.[0] ? [...fetched[0]] : [];
+    // HA returns nothing for attributes with skip_initial_state, so it is fetched and removed here.
+    if (readsMore && resumed.skipInitialState) entries.shift();
+    const newPoints: StatePoint[] = entries.map((item) => {
+      let value = this._rawState(item);
+      if (this._config.transform) value = this._applyTransform(value, item);
+      return [this._changeTime(item), timelineState(value)];
+    });
+    const points = [...resumed.points, ...newPoints];
+    if (this._cache && newPoints.length > 0) {
+      const toCache: StateEntryCache = {
+        span: this._graphSpan,
+        card_version: pjson.version,
+        last_fetched: new Date(),
+        data: points,
+      };
+      await this._setCache(this._entityID, toCache);
+    }
+    this._states = points.length > 0 ? points : undefined;
+    return points.length > 0;
   }
 
   private _transformAndFill(
@@ -411,8 +563,7 @@ export default class GraphEntry {
     if (this._config.transform) {
       currentState = this._applyTransform(currentState, item);
     }
-    let stateParsed: number | null = parseFloat(currentState as string);
-    stateParsed = !Number.isNaN(stateParsed) ? stateParsed : null;
+    let stateParsed = parseState(currentState);
     if (stateParsed === null) {
       if (this._config.fill_raw === 'zero') {
         stateParsed = 0;
@@ -426,12 +577,9 @@ export default class GraphEntry {
   }
 
   private _applyTransform(value: unknown, historyItem: HassHistoryEntry | StatisticValue): number | null {
-    return new Function('x', 'hass', 'entity', `'use strict'; ${this._config.transform}`).call(
-      this,
-      value,
-      this._hass,
-      historyItem,
-    );
+    // Compiled on first use, not in the constructor: a mistake in the code shows when the data loads, as it always did
+    this._transform ??= new Function('x', 'hass', 'entity', `'use strict'; ${this._config.transform}`) as Transform;
+    return this._transform.call(this, value, this._hass, historyItem);
   }
 
   private async _fetchRecent(
@@ -445,11 +593,14 @@ export default class GraphEntry {
     if (end) url += `&end_time=${end.toISOString()}`;
     if (skipInitialState) url += '&skip_initial_state';
     url += '&significant_changes_only=0';
+    // The attributes are only read for an attribute or by the transform (which gets the whole entry): they can be
+    // large (lists of prices, forecasts) and come with every state. Not `minimal_response`: it drops the entries
+    // that repeat the same state, which the lines and `group_by` count.
+    if (!this._config.attribute && !this._config.transform) url += '&no_attributes';
     return this._hass?.callApi('GET', url);
   }
 
   private async _generateData(start: Date, end: Date): Promise<EntityEntryCache> {
-    // eslint-disable-next-line @typescript-eslint/no-empty-function
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
     let data;
     try {
@@ -462,15 +613,10 @@ export default class GraphEntry {
         `'use strict'; ${this._config.data_generator}`,
       );
       data = await datafn(this._entityState, start, end, this._hass, moment);
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    } catch (e: any) {
-      const funcTrimmed =
-        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-        this._config.data_generator!.length <= 100
-          ? // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-            this._config.data_generator!.trim()
-          : // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-            `${this._config.data_generator!.trim().substring(0, 98)}...`;
+    } catch (e) {
+      const generator = this._config.data_generator || '';
+      const funcTrimmed = generator.length <= 100 ? generator.trim() : `${generator.trim().substring(0, 98)}...`;
+      if (!(e instanceof Error)) throw new Error(`${e} in '${funcTrimmed}'`);
       e.message = `${e.name}: ${e.message} in '${funcTrimmed}'`;
       e.name = 'Error';
       throw e;
@@ -502,52 +648,57 @@ export default class GraphEntry {
   }
 
   private _dataBucketer(history: EntityEntryCache, timeRange: DateRange): HistoryBuckets {
-    const ranges = Array.from(timeRange.reverseBy('milliseconds', { step: this._groupByDurationMs })).reverse();
-    // const res: EntityCachePoints[] = [[]];
-    const buckets: HistoryBuckets = [];
-    ranges.forEach((range, index) => {
-      buckets[index] = { timestamp: range.valueOf(), data: [] };
-    });
+    const buckets: HistoryBuckets = bucketStarts(
+      timeRange.start.valueOf(),
+      timeRange.end.valueOf(),
+      this._groupByDuration,
+      this._timezone,
+    ).map((timestamp) => ({ timestamp, data: [] }));
+    // Each entry goes into the last bucket starting at or before it. Entries before the first
+    // bucket or at/after the start of the last one are dropped. Bucket timestamps are sorted,
+    // so a binary search keeps this fast with many points and small group_by durations.
+    // `before[i]`: the last real state strictly before bucket i starts, for start_with_last
+    const before: (EntityCachePoints[number] | undefined)[] = [];
     history?.data.forEach((entry) => {
-      buckets.some((bucket, index) => {
-        if (bucket.timestamp > entry[0] && index > 0) {
-          if (entry[0] >= buckets[index - 1].timestamp) {
-            buckets[index - 1].data.push(entry);
-            return true;
-          }
-        }
-        return false;
-      });
+      let lo = 0;
+      let hi = buckets.length;
+      // first index whose timestamp is > entry[0]
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (buckets[mid].timestamp > entry[0]) hi = mid;
+        else lo = mid + 1;
+      }
+      if (lo > 0 && lo < buckets.length) buckets[lo - 1].data.push(entry);
+      if (entry[1] !== null && lo < buckets.length && (before[lo]?.[0] ?? -Infinity) <= entry[0]) before[lo] = entry;
     });
+    for (let i = 1; i < buckets.length; i++) before[i] ??= before[i - 1];
     let lastNonNullBucketValue: number | null = null;
     const now = new Date().getTime();
+    const fill = this._config.group_by.fill;
+    const timeAvg = this._config.group_by.func === 'time_avg';
     buckets.forEach((bucket, index) => {
+      // `last` and `zero` don't fill the future, unless the data is generated
+      const past = bucket.timestamp <= now || !!this._config.data_generator;
+      // An empty bucket keeps its fill value: starting it too would turn `fill: zero` into a drop.
+      // With time_avg, a past bucket always starts with the state it holds: its true average when empty
+      const start = before[index];
+      if (start && ((this._config.group_by.start_with_last && bucket.data.length > 0) || (timeAvg && past))) {
+        bucket.data.unshift([bucket.timestamp, start[1]]);
+      }
+      // `zero` fills a bucket without a value, whether it has no data or only unavailable states
+      if (fill === 'zero' && past && bucket.data.length > 0 && bucket.data.every((entry) => entry[1] === null)) {
+        bucket.data = bucket.data.map(([ts]) => [ts, 0]);
+      }
       if (bucket.data.length === 0) {
-        if (this._config.group_by.fill === 'last' && (bucket.timestamp <= now || this._config.data_generator)) {
+        if (fill === 'last' && past) {
           bucket.data[0] = [bucket.timestamp, lastNonNullBucketValue];
-        } else if (this._config.group_by.fill === 'zero' && (bucket.timestamp <= now || this._config.data_generator)) {
+        } else if (fill === 'zero' && past) {
           bucket.data[0] = [bucket.timestamp, 0];
-        } else if (this._config.group_by.fill === 'null') {
+        } else if (fill === 'null') {
           bucket.data[0] = [bucket.timestamp, null];
         }
       } else {
-        lastNonNullBucketValue = bucket.data.slice(-1)[0][1];
-      }
-      if (this._config.group_by.start_with_last) {
-        if (index > 0) {
-          if (bucket.data.length === 0 || bucket.data[0][0] !== bucket.timestamp) {
-            const prevBucketData = buckets[index - 1].data;
-            bucket.data.unshift([bucket.timestamp, prevBucketData[prevBucketData.length - 1][1]]);
-          }
-        } else {
-          const firstIndexAfter = history.data.findIndex((entry) => {
-            if (entry[0] > bucket.timestamp) return true;
-            return false;
-          });
-          if (firstIndexAfter > 0) {
-            bucket.data.unshift([bucket.timestamp, history.data[firstIndexAfter - 1][1]]);
-          }
-        }
+        lastNonNullBucketValue = bucket.data[bucket.data.length - 1][1];
       }
     });
     buckets.shift();
@@ -569,11 +720,10 @@ export default class GraphEntry {
     return items.reduce((sum, entry, index) => {
       let val = 0;
       if (entry && entry[1] === null) {
-        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-        val = items[lastIndex][1]!;
+        // `null` when the first items are null: adds nothing, as `sum + null` did
+        val = items[lastIndex][1] ?? 0;
       } else {
-        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-        val = entry[1]!;
+        val = entry[1] ?? 0;
         lastIndex = index;
       }
       return sum + val;
@@ -588,43 +738,31 @@ export default class GraphEntry {
 
   private _minimum(items: EntityCachePoints): number | null {
     let min: number | null = null;
-    items.forEach((item) => {
-      if (item[1] !== null)
-        if (min === null) min = item[1];
-        else min = Math.min(item[1], min);
-    });
+    for (const [, value] of items) if (value !== null && (min === null || value < min)) min = value;
     return min;
   }
 
   private _maximum(items: EntityCachePoints): number | null {
     let max: number | null = null;
-    items.forEach((item) => {
-      if (item[1] !== null)
-        if (max === null) max = item[1];
-        else max = Math.max(item[1], max);
-    });
+    for (const [, value] of items) if (value !== null && (max === null || value > max)) max = value;
     return max;
   }
 
   private _last(items: EntityCachePoints): number | null {
-    if (items.length === 0) return null;
-    return items.slice(-1)[0][1];
+    return items.length === 0 ? null : items[items.length - 1][1];
   }
 
   private _first(items: EntityCachePoints): number | null {
-    if (items.length === 0) return null;
-    return items[0][1];
+    return items.length === 0 ? null : items[0][1];
   }
 
   private _median(items: EntityCachePoints) {
-    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-    const itemsDup = this._filterNulls([...items]).sort((a, b) => a[1]! - b[1]!);
+    const itemsDup = this._filterNulls([...items]).sort((a, b) => a[1] - b[1]);
     if (itemsDup.length === 0) return null;
     if (itemsDup.length === 1) return itemsDup[0][1];
     const mid = Math.floor((itemsDup.length - 1) / 2);
     if (itemsDup.length % 2 === 1) return itemsDup[mid][1];
-    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-    return (itemsDup[mid][1]! + itemsDup[mid + 1][1]!) / 2;
+    return (itemsDup[mid][1] + itemsDup[mid + 1][1]) / 2;
   }
 
   private _delta(items: EntityCachePoints): number | null {
@@ -637,13 +775,27 @@ export default class GraphEntry {
     const noNulls = this._filterNulls(items);
     const first = this._first(noNulls);
     const last = this._last(noNulls);
-    if (first === null || last === null) {
-      return null;
-    }
-    return last - first;
+    return first === null || last === null ? null : last - first;
   }
 
-  private _filterNulls(items: EntityCachePoints): EntityCachePoints {
-    return items.filter((item) => item[1] !== null);
+  // Like Home Assistant's `total_increasing` sensors: a drop of more than 10% is a reset, counted from 0
+  private _increase(items: EntityCachePoints): number | null {
+    const values = this._filterNulls(items).map(([, value]) => value);
+    if (values.length === 0) return null;
+    let increase = 0;
+    for (let i = 1; i < values.length; i++) {
+      increase += values[i] < 0.9 * values[i - 1] ? values[i] : values[i] - values[i - 1];
+    }
+    return increase;
   }
+
+  private _filterNulls(items: EntityCachePoints): [number, number][] {
+    return items.filter((item): item is [number, number] => item[1] !== null);
+  }
+}
+
+// A state as a number: null when it isn't one
+function parseState(state: unknown): number | null {
+  const parsed = parseFloat(state as string);
+  return Number.isNaN(parsed) ? null : parsed;
 }
